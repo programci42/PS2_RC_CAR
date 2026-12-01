@@ -11,3 +11,5 @@ Individual relay diagnostics: [0.4.33 notes](../docs/en/WIFI_0433.md).
 USB enumeration investigation: [0.4.35 findings](../docs/en/WIFI_0435.md). The two-relay board remains unresponsive before HID identification.
 
 Relay USB recovery and R1 startup signal: [0.4.37 notes](../docs/en/WIFI_0437.md). R1 must be physically unused.
+
+Automatic second relay board (USBRelay1/2/4/8, 16C0:05DF) next to Seda: [0.4.38 notes](../docs/en/WIFI_0438.md).

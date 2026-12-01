@@ -53,3 +53,18 @@ static int test_native_sources(void){static const struct{const char*source;unsig
  {const char*bad="class X {};";job_http("POST","/exec/source?lang=cpp","\r\nX-PS2-Exec: 1\r\n",(const uint8_t*)bad,strlen(bad),millis(),out,sizeof(out));DelayThread(100000);job_tick(millis());if(job_state!=7)return 30;}
  printf("NATIVE_SOURCE_COMPILER_TEST PASS PS2-local-C++-subset-and-assembler cases=7 arithmetic-loops-labels-output-short-circuit-errors-kernel-thread-query\n");return 0;
 }
+
+/* P-001: the camera must be dormant at boot and load only from the main loop,
+   without stopping the gamepad thread (0.4.39 lost pad/display/Wi-Fi). */
+static int test_native_camera_load(void){unsigned ticks=runtime.pad_ticks;uint32_t until=millis()+6000;
+ if(cam_loaded||cam_bound||cam_wanted)return 1;
+ cam_wanted=1;
+ /* P-030: no enumerated camera in the inventory -> the driver must not load */
+ {uint32_t t=millis()+300;while((int32_t)(millis()-t)<0){cam_service(millis());DelayThread(5000);}if(cam_loaded)return 4;}
+ printf("NATIVE_CAMERA_GATE_TEST PASS no-camera-no-load\n");
+ {UsbCachedDevice*d=&usb_logged.device[USB_INVENTORY_MAX-1];if(!usb_log_at)usb_log_at=1;d->vid=0x1415;d->pid=0x2000;d->present=1;}  /* emulator has no camera */
+ while(!cam_bound&&!cam_load_failed&&(int32_t)(millis()-until)<0){cam_service(millis());DelayThread(5000);}
+ if(!cam_bound)return 2;
+ DelayThread(500000);
+ if(runtime.pad_ticks-ticks<20){printf("CAMERA pad ticks=%u\n",(unsigned)(runtime.pad_ticks-ticks));return 3;}
+ printf("NATIVE_CAMERA_LOAD_TEST PASS dormant-at-boot main-thread-load nonblocking-bind thread-started pad-alive iopFreeKb=%d\n",cam_iop_free_kb);return 0;}

@@ -23,6 +23,7 @@ typedef struct {
     unsigned int state,actions,selected,row,column,shift,reveal,use_saved,authenticated,dirty;
     unsigned int boot_flags; /* driver, USB, firmware, radio */
     uint32_t ticket,held_buttons,repeat_at,repeat_dir;
+    uint32_t rescan_confirm_at;unsigned rescan_request; /* #4374 L2 rescan */
     RtlScanList scan;
     uint8_t known[RTL_SCAN_CAPACITY];
     unsigned linked,active_ap,ip_return;

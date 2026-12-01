@@ -17,10 +17,14 @@ typedef uint8_t u8;
 #define USB_RECIP_INTERFACE 1
 #define USB_RECIP_DEVICE 0
 #define USB_REQ_SET_REPORT 9
+#define USB_REQ_GET_REPORT 1
+#define USB_REQ_GET_DESCRIPTOR 6
+#define USB_DT_STRING 3
+#define USB_DIR_IN 128
 #define TH_C 0
 #define MODULE_NO_RESIDENT_END 1
 #define MODULE_RESIDENT_END 0
-typedef struct {unsigned short idVendor,idProduct;} UsbDeviceDescriptor;
+typedef struct {unsigned short idVendor,idProduct;u8 iProduct;} UsbDeviceDescriptor;
 typedef struct {u8 bLength,bDescriptorType;unsigned short wTotalLength;u8 bNumInterfaces,bConfigurationValue,iConfiguration,bmAttributes,bMaxPower;} UsbConfigDescriptor;
 typedef struct {u8 bLength,bDescriptorType,bInterfaceNumber,bAlternateSetting,bNumEndpoints,bInterfaceClass,bInterfaceSubClass,bInterfaceProtocol,iInterface;} UsbInterfaceDescriptor;
 typedef struct {u8 bLength,bDescriptorType,bEndpointAddress,bmAttributes,wMaxPacketSizeLB,wMaxPacketSizeHB,bInterval;} UsbEndpointDescriptor;

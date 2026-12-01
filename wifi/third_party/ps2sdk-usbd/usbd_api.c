@@ -41,7 +41,7 @@ int sceUsbdDiagnosticSnapshot(u32 *out, unsigned words)
 #else
     oldgp=NULL;
 #endif
-    if (!out || words!=5 || usbdLock()) {
+    if (!out || (words!=5 && words!=37) || usbdLock()) {
 #if USE_GP_REGISTER
         SetGP(oldgp);
 #endif
@@ -54,6 +54,21 @@ int sceUsbdDiagnosticSnapshot(u32 *out, unsigned words)
     for (dev=memPool->m_deviceTreeRoot->m_childListStart;dev;dev=dev->m_next) {
         unsigned p=dev->m_attachedToPortNo;
         if(p>=1&&p<=2)out[p+1]|=((unsigned)dev->m_deviceStatus<<8)|(dev->m_id&255);
+    }
+    if (words == 37) {
+        unsigned id;
+        for (id = 0; id < 32; id++) {
+            out[5 + id] = 0;
+            if (!id || id >= (unsigned)usbConfig.m_maxDevices) continue;
+            dev = &memPool->m_deviceTreeBuf[id];
+            if (!dev->m_parent) continue;
+            out[5 + id] = dev->m_deviceStatus |
+                ((dev->m_parent->m_id & 255) << 8) |
+                ((dev->m_attachedToPortNo & 255) << 16) |
+                (!!dev->m_timer.m_isActive << 24) |
+                (!!dev->m_ioRequest.m_busyFlag << 25) |
+                (!!dev->m_resetFlag << 26);
+        }
     }
     usbdUnlock();
 #if USE_GP_REGISTER

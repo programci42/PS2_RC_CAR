@@ -17,14 +17,27 @@ int sceUsbdResetMatchedDevice(int,unsigned,unsigned);
 
 #include "seda_relay_rpc.h"
 
-#define MODNAME "Seda USB HID relay driver"
+#define MODNAME "Seda + USBRelay HID relay driver"
 
-IRX_ID(MODNAME, 1, 0);
+IRX_ID(MODNAME, 1, 1);
 
 #define SEDA_VID 0x178e
 #define SEDA_PID 0x07d9
 #define SEDA_HID_PACKET_SIZE 9
 #define SEDA_HID_FALLBACK_PACKET_SIZE 65
+
+/* Second board family, found automatically like a keyboard (no setting):
+   the common "USBRelay1/2/4/8" V-USB HID board (Windows: usb_relay_device.dll,
+   bus name "USBRelay8"). 16C0:05DF is the shared V-USB HID ID, so the product
+   string must start with "USBRelay" before the board is used. Protocol:
+   SET_REPORT(feature) 8 bytes [0xFF|0xFD, relay] = ON|OFF, [0xFC] = all OFF;
+   GET_REPORT(feature) 8 bytes: serial in 0..4, relay bitmask in byte 7. */
+#define DCT_VID 0x16c0
+#define DCT_PID 0x05df
+#define DCT_REPORT_SIZE 8
+#define DCT_CMD_ON 0xff
+#define DCT_CMD_OFF 0xfd
+#define DCT_CMD_ALL_OFF 0xfc
 
 typedef struct {
     int dev_id;
@@ -36,6 +49,13 @@ typedef struct {
     int transfer_result;
     int transfer_bytes;
     int interrupt_out_packet_size;
+    int board;              /* SEDA_RELAY_BOARD_* */
+    int channels;
+    int i_product;          /* DCT: product string index */
+    int ident_pending;      /* DCT: configured, identity not yet checked */
+    int ident_fails;
+    int relay_state;        /* DCT: last bitmask read back, -1 unknown */
+    char serial[8];
     u8 report[SEDA_HID_FALLBACK_PACKET_SIZE] __attribute__((aligned(64)));
 } SedaRelayDevice;
 
@@ -150,7 +170,13 @@ static void config_done(int result, int bytes, void *arg)
     if(relay_dev.dev_id<0)return;
     relay_dev.transfer_result=result;
 
-    if (result == USB_RC_OK) {
+    if (result == USB_RC_OK && relay_dev.board == SEDA_RELAY_BOARD_DCT) {
+        /* Not READY until the IOP thread has read "USBRelayN" and the state. */
+        relay_dev.configured = 1;
+        relay_dev.status = SEDA_RELAY_STATUS_CONNECTED;
+        relay_dev.ident_pending = 1;
+        printf("SEDA RELAY: USBRelay configured, identifying\n");
+    } else if (result == USB_RC_OK) {
         relay_dev.configured = 1;
         relay_dev.status = SEDA_RELAY_STATUS_READY;
         printf("SEDA RELAY: USB configuration ready\n");
@@ -170,13 +196,17 @@ static int wait_transfer_result(int start_result)
         return start_result;
     }
 
-    for (i = 0; i < 300; i++) {
+    /* 1 s (was 3 s, ismail #4267): a stuck relay transfer is reported before the
+       EE's 1.3 s deadline, so the all-OFF recovery starts sooner. */
+    /* 1 ms steps (was 10 ms, ismail #4316): each relay command is two USB
+       transfers and the 10 ms polling made every command take ~30 ms. */
+    for (i = 0; i < 1000; i++) {
         if(relay_dev.status==SEDA_RELAY_STATUS_DISCONNECTED)return SEDA_RELAY_ERR_NOT_READY;
         if (PollSema(done_sema) == 0) {
             return relay_dev.transfer_result;
         }
 
-        DelayThread(10000);
+        DelayThread(1000);
     }
 
     printf("SEDA RELAY: USB transfer timeout\n");
@@ -252,6 +282,136 @@ static int send_interrupt_report(int report_len)
     return wait_transfer_result(start_result);
 }
 
+/* ---- USBRelayN (DCT) board ---------------------------------------------- */
+static int dct_control(int request_type, int request, int value, int index, int len)
+{
+    int start_result;
+
+    if (transfer_pending || configuration_pending || relay_dev.control_ep < 0) {
+        return SEDA_RELAY_ERR_NOT_READY;
+    }
+    clear_done_sema();transfer_pending=1;transfer_generation=relay_generation;
+    start_result = sceUsbdControlTransfer(relay_dev.control_ep, request_type, request, value, index, len,
+                                          relay_dev.report, transfer_done, (void*)transfer_generation);
+    return wait_transfer_result(start_result);
+}
+
+/* GET_REPORT(feature): serial in bytes 0..4, relay bitmask in byte 7. */
+static int dct_read_state(void)
+{
+    int r,i;
+
+    if (transfer_pending) {
+        return SEDA_RELAY_ERR_NOT_READY;
+    }
+    memset(relay_dev.report, 0, sizeof(relay_dev.report));
+    r = dct_control(USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE, USB_REQ_GET_REPORT,
+                    3 << 8, relay_dev.interface_no, DCT_REPORT_SIZE);
+    if (r != USB_RC_OK) {
+        return r;
+    }
+    if (relay_dev.transfer_bytes < DCT_REPORT_SIZE) {
+        return SEDA_RELAY_ERR_USB;
+    }
+    for (i = 0; i < 5; i++) {
+        u8 c = relay_dev.report[i];
+        relay_dev.serial[i] = (c >= 0x20 && c < 0x7f) ? (char)c : '?';
+    }
+    relay_dev.serial[5] = 0;
+    relay_dev.relay_state = relay_dev.report[7];
+    return USB_RC_OK;
+}
+
+static int dct_set(int cmd, int relay)
+{
+    if (transfer_pending) {
+        return SEDA_RELAY_ERR_NOT_READY;
+    }
+    memset(relay_dev.report, 0, sizeof(relay_dev.report));
+    relay_dev.report[0] = (u8)cmd;
+    relay_dev.report[1] = (u8)relay;
+    return dct_control(USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE, USB_REQ_SET_REPORT,
+                       3 << 8, relay_dev.interface_no, DCT_REPORT_SIZE);
+}
+
+/* Command 1..8 = ON, 17..24 = OFF (same numbering as the Seda board). The
+   board is read back after every change: success means the relay really
+   switched, not only that USB accepted the packet. */
+static int dct_send_command(int command)
+{
+    int on = command <= 8, relay = on ? command : command - 16, bit = 1 << (relay - 1), r;
+
+    if (command == SEDA_RELAY_CMD_ALL_OFF) {          /* both motor relays drop together */
+        r = dct_set(DCT_CMD_ALL_OFF, 0);
+        if (r != USB_RC_OK || dct_read_state() != USB_RC_OK) {
+            return SEDA_RELAY_ERR_USB;
+        }
+        if (relay_dev.relay_state & ((1 << relay_dev.channels) - 1)) {
+            printf("SEDA RELAY: USBRelay all-OFF read back %02x\n", relay_dev.relay_state);
+            return SEDA_RELAY_ERR_USB;
+        }
+        return SEDA_RELAY_OK;
+    }
+
+    if (relay > relay_dev.channels) {
+        /* OFF on a missing channel is trivially true; ON is a wiring error. */
+        return on ? SEDA_RELAY_ERR_BAD_COMMAND : SEDA_RELAY_OK;
+    }
+    r = dct_set(on ? DCT_CMD_ON : DCT_CMD_OFF, relay);
+    if (r != USB_RC_OK) {
+        return SEDA_RELAY_ERR_USB;
+    }
+    r = dct_read_state();
+    if (r != USB_RC_OK) {
+        return SEDA_RELAY_ERR_USB;
+    }
+    if (((relay_dev.relay_state & bit) != 0) != on) {
+        printf("SEDA RELAY: USBRelay R%d read back %s\n", relay, on ? "OFF" : "ON");
+        return SEDA_RELAY_ERR_USB;
+    }
+    return SEDA_RELAY_OK;
+}
+
+/* Runs in the IOP watchdog thread (blocking transfers are allowed there,
+   not in the USBD connect callback). Product string must be "USBRelayN". */
+static void dct_identify(void)
+{
+    int r,i,len,n;
+    char name[24];
+
+    r = dct_control(USB_DIR_IN, USB_REQ_GET_DESCRIPTOR, (USB_DT_STRING << 8) | relay_dev.i_product, 0x0409, 64);
+    if (r == USB_RC_OK) {
+        len = relay_dev.transfer_bytes < relay_dev.report[0] ? relay_dev.transfer_bytes : relay_dev.report[0];
+        for (i = 0, n = 2; n + 1 < len && i < (int)sizeof(name) - 1; n += 2) {
+            name[i++] = relay_dev.report[n + 1] ? '?' : (char)relay_dev.report[n];
+        }
+        name[i] = 0;
+        if (relay_dev.report[1] != USB_DT_STRING || memcmp(name, "USBRelay", 8) != 0) {
+            /* Another V-USB gadget: never send relay commands to it. */
+            printf("SEDA RELAY: 16c0:05df is \"%s\", not a USBRelay board; ignored\n", name);
+            relay_dev.ident_pending = 0;
+            relay_dev.board = SEDA_RELAY_BOARD_NONE;
+            return;
+        }
+        n = name[8] - '0';
+        relay_dev.channels = (n >= 1 && n <= 8) ? n : 8;
+        r = dct_set(DCT_CMD_ALL_OFF, 0);          /* known state before the EE drives */
+        if (r == USB_RC_OK) {
+            r = dct_read_state();
+        }
+        if (r == USB_RC_OK && relay_dev.relay_state == 0) {
+            relay_dev.ident_pending = 0;
+            relay_dev.ident_fails = 0;
+            relay_dev.status = SEDA_RELAY_STATUS_READY;
+            printf("SEDA RELAY: %s serial %s ready, %d relays, all OFF\n", name, relay_dev.serial, relay_dev.channels);
+            return;
+        }
+    }
+    if (++relay_dev.ident_fails % 20 == 1) {
+        printf("SEDA RELAY: USBRelay identify failed %d (try %d)\n", r, relay_dev.ident_fails);
+    }
+}
+
 static UsbInterfaceDescriptor *find_hid_interface(int dev_id, UsbConfigDescriptor *conf)
 {
     u8 *ptr = (u8 *)conf + conf->bLength;
@@ -313,6 +473,26 @@ static UsbEndpointDescriptor *find_interrupt_out_endpoint(UsbInterfaceDescriptor
     return NULL;
 }
 
+static int reset_matched(int id)
+{
+    if (relay_dev.board == SEDA_RELAY_BOARD_DCT) {
+        return sceUsbdResetMatchedDevice(id, DCT_VID, DCT_PID);
+    }
+    return sceUsbdResetMatchedDevice(id, target_vid, target_pid);
+}
+
+static int board_of(UsbDeviceDescriptor *dev)
+{
+    if (dev->idVendor == target_vid && dev->idProduct == target_pid) {
+        return SEDA_RELAY_BOARD_SEDA;
+    }
+    /* No product string -> cannot be told apart from other V-USB devices. */
+    if (dev->idVendor == DCT_VID && dev->idProduct == DCT_PID && dev->iProduct) {
+        return SEDA_RELAY_BOARD_DCT;
+    }
+    return SEDA_RELAY_BOARD_NONE;
+}
+
 static int seda_probe(int dev_id)
 {
     UsbDeviceDescriptor *dev;
@@ -325,7 +505,7 @@ static int seda_probe(int dev_id)
         return 0;
     }
 
-    if (dev->idVendor != target_vid || dev->idProduct != target_pid) {
+    if (!board_of(dev)) {
         return 0;
     }
 
@@ -369,6 +549,10 @@ static int seda_connect(int dev_id)
     relay_dev.control_ep = -1;
     relay_dev.interrupt_out_ep = -1;
     relay_dev.dev_id = dev_id;
+    relay_dev.board = board_of(dev);
+    relay_dev.channels = relay_dev.board == SEDA_RELAY_BOARD_SEDA ? 8 : 0;
+    relay_dev.i_product = dev->iProduct;
+    relay_dev.relay_state = -1;
     relay_dev.control_ep = sceUsbdOpenPipe(dev_id, NULL);
     if (relay_dev.control_ep < 0) {
         relay_dev.status = SEDA_RELAY_STATUS_DISCONNECTED;
@@ -412,7 +596,7 @@ static int seda_disconnect(int dev_id)
 
         /* Leave report DMA memory intact until completion or LDD retirement. */
         if(live_mask||transfer_pending)relay_fault=1;
-        relay_generation++;relay_dev.dev_id=-1;relay_dev.configured=0;
+        relay_generation++;relay_dev.dev_id=-1;relay_dev.configured=0;relay_dev.ident_pending=0;relay_dev.relay_state=-1;
         relay_dev.control_ep = -1;
         relay_dev.interrupt_out_ep = -1;
         relay_dev.status = SEDA_RELAY_STATUS_DISCONNECTED;
@@ -454,6 +638,22 @@ static int seda_send_command(int command, int mode, int *control_result, int *in
      * a relay back on while the IOP watchdog is shutting the board down. */
     if((watchdog_stopping||relay_fault)&&command<=8){SignalSema(lock_sema);return SEDA_RELAY_ERR_NOT_READY;}
     if(command>=1&&command<=8&&(live_mask&(1u<<((command-1)^1)))){SignalSema(lock_sema);return SEDA_RELAY_ERR_BAD_COMMAND;}
+
+    if (relay_dev.board == SEDA_RELAY_BOARD_DCT) {
+        if (relay_dev.status != SEDA_RELAY_STATUS_READY) {
+            SignalSema(lock_sema);
+            return SEDA_RELAY_ERR_NOT_READY;
+        }
+        result = dct_send_command(command);
+        SignalSema(lock_sema);
+        if (control_result) {
+            *control_result = result;
+        }
+        if (interrupt_result) {
+            *interrupt_result = relay_dev.relay_state;
+        }
+        return result;
+    }
 
     if (mode == SEDA_RELAY_MODE_AUTO) {
         fill_seda_payload_report(command);
@@ -594,6 +794,13 @@ static void *rpc_handler(int command, void *buffer, int size)
        Never reset USBD or the Wi-Fi LDD to recover the relay. */
     if(command==SEDA_RELAY_RPC_GET_STATUS){
         if(relay_dev.status==SEDA_RELAY_STATUS_READY&&!relay_fault){missing_polls=0;rebinds=0;}
+        /* A foreign 16C0:05DF gadget stays attached but is never reset or driven. */
+        else if(relay_dev.dev_id>=0&&relay_dev.board==SEDA_RELAY_BOARD_NONE)missing_polls=0;
+        /* 0.4.51 (#3886, P-024): no relay device at all -> nothing to recover.
+           USBD already probes a relay that is plugged in later. Before, this
+           rebound the LDD (Unregister/RegisterLdd) every ~6 s with no board
+           attached, racing the Wi-Fi driver inside USBD: random IOP freezes. */
+        else if(relay_dev.dev_id<0)missing_polls=0;
         else if(++missing_polls>=20&&(!live_mask||relay_fault))command=SEDA_RELAY_RPC_RECOVER;
     }
     switch (command) {
@@ -613,7 +820,7 @@ static void *rpc_handler(int command, void *buffer, int size)
         {int id=relay_dev.dev_id,r;
          /* Endpoint retirement precedes buffer reuse. This does not power
             cycle/reset the shared controller, hub or Wi-Fi device. */
-         if(id>=0 && sceUsbdResetMatchedDevice(id,target_vid,target_pid)==USB_RC_OK){
+         if(id>=0 && reset_matched(id)==USB_RC_OK){
              /* USBD removes endpoint DMA structures on a 200 ms timer.
                 Do not reuse the report buffer until retirement completes. */
              DelayThread(250000);
@@ -629,7 +836,8 @@ static void *rpc_handler(int command, void *buffer, int size)
         SignalSema(lock_sema);
         break;
     case SEDA_RELAY_RPC_SEND_COMMAND:
-        if ((packet->command<1 || packet->command>8) && (packet->command<17 || packet->command>24)) {packet->result=SEDA_RELAY_ERR_BAD_COMMAND;break;}
+        if ((packet->command<1 || packet->command>8) && (packet->command<17 || packet->command>24) && packet->command!=SEDA_RELAY_CMD_ALL_OFF) {packet->result=SEDA_RELAY_ERR_BAD_COMMAND;break;}
+        if(packet->command==SEDA_RELAY_CMD_ALL_OFF&&(relay_dev.dev_id<0||relay_dev.board!=SEDA_RELAY_BOARD_DCT)){packet->result=SEDA_RELAY_ERR_BAD_COMMAND;break;}
         if(watchdog_stopping&&packet->command<=8){packet->result=SEDA_RELAY_ERR_NOT_READY;break;}
         /* Record possible ON before USB submission, never assume failed OFF. */
         if(packet->command<=8){
@@ -638,7 +846,7 @@ static void *rpc_handler(int command, void *buffer, int size)
         }
         packet->result = seda_send_command(packet->command, packet->mode, &packet->control_result, &packet->interrupt_result);
         if(packet->result==SEDA_RELAY_OK){watchdog_ticks=0;watchdog_mode=packet->mode;
-            if(packet->command<=8)live_mask|=1u<<(packet->command-1);else live_mask&=~(1u<<(packet->command-17));}
+            if(packet->command<=8)live_mask|=1u<<(packet->command-1);else if(packet->command==SEDA_RELAY_CMD_ALL_OFF)live_mask=0;else live_mask&=~(1u<<(packet->command-17));}
         else {relay_fault=1;watchdog_ticks=20;}
         packet->status = relay_fault?SEDA_RELAY_STATUS_CONNECTED:relay_dev.status;
         break;
@@ -657,10 +865,20 @@ static void *rpc_handler(int command, void *buffer, int size)
         break;
     }
 
+    packet->board = relay_dev.dev_id >= 0 ? relay_dev.board : SEDA_RELAY_BOARD_NONE;
+    packet->channels = relay_dev.dev_id >= 0 ? relay_dev.channels : 0;
+    packet->relay_state = relay_dev.board == SEDA_RELAY_BOARD_DCT && relay_dev.dev_id >= 0 ? relay_dev.relay_state : -1;
+    memset(packet->serial, 0, sizeof(packet->serial));
+    if (relay_dev.board == SEDA_RELAY_BOARD_DCT && relay_dev.dev_id >= 0) {
+        memcpy(packet->serial, relay_dev.serial, 6);     /* 5 characters + NUL */
+    }
     return buffer;
 }
 static void watchdog_step(void){unsigned i;int a,b;
         if(watchdog_ticks<100)watchdog_ticks++;
+        /* USBRelayN found: read its name/state here (10 Hz retry while it answers slowly). */
+        if(relay_dev.ident_pending&&relay_dev.dev_id>=0&&!transfer_pending&&!configuration_pending){
+            WaitSema(lock_sema);if(relay_dev.ident_pending&&relay_dev.dev_id>=0)dct_identify();SignalSema(lock_sema);}
         if((relay_fault||watchdog_ticks>=20)&&live_mask){watchdog_stopping=1;
             for(i=0;i<8;i++)if(seda_send_command(17+i,watchdog_mode,&a,&b)==SEDA_RELAY_OK)live_mask&=~(1u<<i);
             watchdog_stopping=0;
@@ -713,7 +931,7 @@ int _start(int argc, char *argv[])
         return MODULE_NO_RESIDENT_END;
     }
 
-    if (sceUsbdRegisterLdd(&seda_driver) < 0) {
+    if (sceUsbdRegisterLdd(&seda_driver) != USB_RC_OK) {
         printf("SEDA RELAY: sceUsbdRegisterLdd failed\n");
         return MODULE_NO_RESIDENT_END;
     }
@@ -721,7 +939,7 @@ int _start(int argc, char *argv[])
     thread.attr = TH_C;
     thread.thread = rpc_thread;
     thread.priority = 40;
-    thread.stacksize = 0x1000;
+    thread.stacksize = 0x2000;
     thread.option = 0;
 
     th = CreateThread(&thread);
@@ -730,7 +948,7 @@ int _start(int argc, char *argv[])
     }
 
     StartThread(th, NULL);
-    thread.thread=watchdog_thread;thread.priority=41;thread.stacksize=0x1000;
+    thread.thread=watchdog_thread;thread.priority=41;thread.stacksize=0x2000;
     th=CreateThread(&thread);if(th>0)StartThread(th,NULL);else return MODULE_NO_RESIDENT_END;
     printf("SEDA RELAY: IRX loaded\n");
 

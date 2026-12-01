@@ -19,7 +19,7 @@
 #include "wifi_seed.h"
 extern unsigned char iomanx_irx[],filexio_irx[],bdm_irx[],fatfs_irx[],usbmass_irx[];
 extern unsigned int size_iomanx_irx,size_filexio_irx,size_bdm_irx,size_fatfs_irx,size_usbmass_irx;
-static int ready,mc_fault,usb_ready,usb_attempted;
+static int ready,usb_ready,usb_attempted;
 static int card_type,card_free,card_format;
 static int card_seen_formatted;
 static unsigned char mc_buffer[128] __attribute__((aligned(64)));
@@ -31,21 +31,50 @@ static char known_source[256];
 int wifi_seed_known_path(char*out,unsigned cap){if(!known_source[0]||strlen(known_source)>=cap)return -1;strcpy(out,known_source);return 0;}
 static int launch_on_mc,mc_port;
 static void wipe(void*p,unsigned n){volatile unsigned char*v=p;while(n--)*v++=0;}
-static int finish(int issued){
-    int i,cmd,r,done;if(mc_fault)return RTL_NONCE_IO_BUSY;
-    if(issued<0)return RTL_NONCE_READ;
-    for(i=0;i<5000;i++){
-        done=mcSync(MC_NOWAIT,&cmd,&r);
-        if(done==1)return r;
-        if(done<0)return RTL_NONCE_READ;
+/* 0.4.81 (ChatGPT #4082): ONE owner for libmc's single operation slot, shared by
+   this file and wifi_files_native.c. libmc runs one operation at a time; while one
+   is running, a new call returns the busy command number (positive, not an error)
+   and the reply is written later through the pointers/buffers it was given.
+   - Wait at most WIFI_MC_WAIT_MS; on timeout the operation stays pending here.
+   - Nothing new is issued and no card buffer is touched until wifi_mc_idle() has
+     seen it finish. A late open that returned a file is closed, and that close is
+     itself pending until it finishes. Only then is the card "recovered".
+   - All reply targets are static (never stack). Nothing is ever formatted. */
+enum{MCP_NONE,MCP_OP,MCP_OPEN,MCP_CLOSE};
+static int mc_pending,mc_fail_result;static unsigned mc_timeouts,mc_recoveries,mc_fail_line;
+int wifi_mc_idle(void){int cmd,result,done;
+    if(mc_pending==MCP_NONE)return 1;
+    done=mcSync(MC_NOWAIT,&cmd,&result);if(done==0)return 0;
+    if(mc_pending==MCP_OPEN&&done==1&&result>=0&&mcClose(result)==0){mc_pending=MCP_CLOSE;return 0;}
+    mc_pending=MCP_NONE;mc_recoveries++;wipe(mc_buffer,sizeof(mc_buffer));return 1;}
+int wifi_mc_wait_for(int issued,int is_open,unsigned line,int wait_ms){int i,cmd,result,done;
+    if(issued!=0){mc_fail_line=line;mc_fail_result=issued;return WIFI_MC_NOT_ISSUED;}
+    for(i=0;i<wait_ms;i++){
+        done=mcSync(MC_NOWAIT,&cmd,&result);
+        if(done==1){if(result<-1){mc_fail_line=line;mc_fail_result=result;}return result;}
+        if(done<0)return WIFI_MC_NOT_ISSUED;
         DelayThread(1000);
     }
-    mc_fault=1;return RTL_NONCE_IO_BUSY;
-}
+    mc_pending=is_open?MCP_OPEN:MCP_OP;mc_timeouts++;mc_fail_line=line;mc_fail_result=WIFI_MC_TIMEOUT;return WIFI_MC_TIMEOUT;}
+int wifi_mc_wait(int issued,int is_open,unsigned line){return wifi_mc_wait_for(issued,is_open,line,WIFI_MC_WAIT_MS);}
+void wifi_mc_status(unsigned*waiting,unsigned*timeouts,unsigned*recoveries,unsigned*line,int*result){
+    *waiting=mc_pending!=MCP_NONE;*timeouts=mc_timeouts;*recoveries=mc_recoveries;*line=mc_fail_line;*result=mc_fail_result;}
+/* 0.4.84 (ChatGPT #4100): remember that a card call failed only because the card was
+   busy/late, so the caller decides on that, not on a later instantaneous idle check. */
+static int seed_busy;
+static int seed_busy_ret(void){seed_busy=1;return RTL_NONCE_IO_BUSY;}
+int wifi_seed_card_busy(void){return seed_busy;}
+static int seed_result(int r){return r==WIFI_MC_TIMEOUT?seed_busy_ret():r==WIFI_MC_NOT_ISSUED?RTL_NONCE_READ:r;}
+/* 0.4.84 (ChatGPT #4096, 0.4.82 joined after 289 s, 0.4.83 not in 6 min): the Wi-Fi
+   password/seed path keeps the old 5 s card wait. The first card read after boot
+   can be slow; 2 s made it time out and the known network was not joined. */
+#define SEED_MC_WAIT_MS 5000
+#define finish(x) (wifi_mc_idle()?seed_result(wifi_mc_wait_for((x),0,__LINE__,SEED_MC_WAIT_MS)):seed_busy_ret())
+#define finish_open(x) (wifi_mc_idle()?seed_result(wifi_mc_wait_for((x),1,__LINE__,SEED_MC_WAIT_MS)):seed_busy_ret())
 static int card(void){
     int r;
     if(!ready)return RTL_NONCE_READ;
-    if(mc_fault)return RTL_NONCE_IO_BUSY;
+    if(!wifi_mc_idle())return seed_busy_ret();
     card_type=card_free=card_format=0;
     r=finish(mcGetInfo(mc_port,0,&card_type,&card_free,&card_format));
     if(r==RTL_NONCE_IO_BUSY)return r;
@@ -56,28 +85,28 @@ static int card(void){
     return 0;
 }
 static int close_mc(int fd,int result){
-    int r;if(mc_fault)return RTL_NONCE_IO_BUSY;
+    int r;if(!wifi_mc_idle())return seed_busy_ret();
     r=finish(mcClose(fd));return result?result:(r<0?RTL_NONCE_WRITE:0);
 }
 static int mc_read_seed(void *ctx,uint8_t out[64]){
     int r,fd;const char *path=ctx?(const char*)ctx:mc_seed_path;r=card();if(r)return r;
-    fd=finish(mcOpen(mc_port,0,path,FIO_O_RDONLY));
+    fd=finish_open(mcOpen(mc_port,0,path,FIO_O_RDONLY));
     if(fd<0)return fd==sceMcResNoEntry?RTL_NONCE_MISSING:(fd==RTL_NONCE_IO_BUSY?fd:RTL_NONCE_READ);
     memset(mc_buffer,0,sizeof(mc_buffer));SyncDCache(mc_buffer,mc_buffer+sizeof(mc_buffer));
     r=finish(mcRead(fd,UNCACHED_SEG(mc_buffer),65));
     if(r>=0&&r!=64)r=RTL_NONCE_INVALID;else if(r==64){memcpy(out,UNCACHED_SEG(mc_buffer),64);r=0;}
     else if(r!=RTL_NONCE_IO_BUSY)r=RTL_NONCE_READ;
-    r=close_mc(fd,r);if(!mc_fault)wipe(mc_buffer,sizeof(mc_buffer));return r;
+    r=close_mc(fd,r);if(wifi_mc_idle())wipe(mc_buffer,sizeof(mc_buffer));return r;
 }
 static int write_fd(int fd,const uint8_t data[64]){
     int r;memcpy(mc_buffer,data,64);r=finish(mcWrite(fd,mc_buffer,64));
     if(r==64){r=finish(mcFlush(fd));if(r<0&&r!=RTL_NONCE_IO_BUSY)r=RTL_NONCE_WRITE;}
     else if(r!=RTL_NONCE_IO_BUSY)r=RTL_NONCE_WRITE;
-    r=close_mc(fd,r);if(!mc_fault)wipe(mc_buffer,sizeof(mc_buffer));return r;
+    r=close_mc(fd,r);if(wifi_mc_idle())wipe(mc_buffer,sizeof(mc_buffer));return r;
 }
 static int mc_write_seed(void *ctx,const uint8_t data[64]){
     int fd,r;const char *path=ctx?(const char*)ctx:mc_seed_path;r=card();if(r)return r;
-    fd=finish(mcOpen(mc_port,0,path,FIO_O_RDWR));
+    fd=finish_open(mcOpen(mc_port,0,path,FIO_O_RDWR));
     if(fd<0)return fd==RTL_NONCE_IO_BUSY?fd:RTL_NONCE_WRITE;
     /* An existing file must be exactly 64 bytes, and is never truncated. */
     r=finish(mcSeek(fd,0,SEEK_END));if(r!=64)return close_mc(fd,RTL_NONCE_INVALID);
@@ -90,7 +119,7 @@ static int mc_create_seed(void *ctx,const uint8_t data[64]){
     /* Only this one application directory is created. No format/delete API. */
     r=finish(mcMkDir(mc_port,0,mc_directory));
     if(r==RTL_NONCE_IO_BUSY)return r;
-    fd=finish(mcOpen(mc_port,0,mc_seed_path,FIO_O_RDWR|FIO_O_CREAT));
+    fd=finish_open(mcOpen(mc_port,0,mc_seed_path,FIO_O_RDWR|FIO_O_CREAT));
     if(fd<0)return fd==RTL_NONCE_IO_BUSY?fd:RTL_NONCE_WRITE;
     r=finish(mcSeek(fd,0,SEEK_END));if(r!=0)return close_mc(fd,RTL_NONCE_INVALID);
     return write_fd(fd,data);
@@ -162,6 +191,7 @@ int wifi_seed_nonce(const char *unused,uint8_t nonce[32]){
     return rtl_nonce_setup(&target,&source,nonce);
 }
 int wifi_seed_read_known(uint8_t *out,unsigned capacity){
+    seed_busy=0;
     static uint8_t data[4160] __attribute__((aligned(64)));
     static const char *prefix[]={"mass:/","mass:/Release/","mass0:/","mass0:/Release/"};
     char path[256];int i,attempt,fd,n;const char*slash;
@@ -169,12 +199,12 @@ int wifi_seed_read_known(uint8_t *out,unsigned capacity){
     if(launch_on_mc){
         snprintf(known_source,sizeof(known_source),"mc%d:%.247s",mc_port,mc_known_path);
         int result=card();if(result)return -1;
-        fd=finish(mcOpen(mc_port,0,mc_known_path,FIO_O_RDONLY));if(fd<0)return fd==sceMcResNoEntry?0:-1;
+        fd=finish_open(mcOpen(mc_port,0,mc_known_path,FIO_O_RDONLY));if(fd<0)return fd==sceMcResNoEntry?0:-1;
         memset(data,0,sizeof(data));SyncDCache(data,data+sizeof(data));
         /* libmc copies an unaligned file tail in its EE callback. Give both
          * the IOP DMA and that callback the same uncached destination. */
         n=finish(mcRead(fd,UNCACHED_SEG(data),4097));result=close_mc(fd,0);
-        if(n<0||n>4096||result){if(!mc_fault)wipe(data,sizeof(data));return -1;}
+        if(n<0||n>4096||result){if(wifi_mc_idle())wipe(data,sizeof(data));return -1;}
         memcpy(out,UNCACHED_SEG(data),n);wipe(data,sizeof(data));return n;
     }
     load_usb();if(!usb_ready)return -1;

@@ -87,7 +87,11 @@ void wifi_app_input(WifiApp *a,uint32_t buttons,uint32_t now){
     if((a->state==WIFI_LIST||a->state==WIFI_ONLINE)&&(edge&WIFI_TRIANGLE)&&a->selected<a->scan.count){const uint8_t*p=a->static_ip[a->selected][0]?a->static_ip[a->selected]:a->last_ip[a->selected];a->ip_return=a->state;a->state=WIFI_IPEDIT;a->row=a->column=0;if(p[0])snprintf(a->ip_text,sizeof(a->ip_text),"%u.%u.%u.%u",p[0],p[1],p[2],p[3]);else a->ip_text[0]=0;message(a,WIFI_TR("STATIC IP: R2 save | SQUARE DHCP | SELECT cancel"));return;}
     if(a->state==WIFI_LIST){
         if(move&&a->scan.count){if(dir==WIFI_UP)a->selected=(a->selected+a->scan.count-1)%a->scan.count;else if(dir==WIFI_DOWN)a->selected=(a->selected+1)%a->scan.count;a->dirty=1;}
-        if(edge&WIFI_R2)choose_known(a);else if(edge&WIFI_X)choose(a);else if((edge&WIFI_L2)&&!a->linked)scan_start(a);
+        if(edge&WIFI_R2)choose_known(a);else if(edge&WIFI_X)choose(a);
+        else if((edge&WIFI_L2)&&!a->linked)scan_start(a);
+        else if(edge&WIFI_L2){ /* #4374: a scan drops the link, so it needs a second L2 within 3 s */
+            if(a->rescan_confirm_at&&(uint32_t)(now-a->rescan_confirm_at)<=3000){a->rescan_confirm_at=0;a->rescan_request=1;}
+            else{a->rescan_confirm_at=now?now:1;message(a,WIFI_TR("Scanning disconnects Wi-Fi. Press L2 again within 3 s to scan."));}}
     }else if(a->state==WIFI_PASSWORD){
         if(move){
             if(dir==WIFI_UP)a->row=(a->row+4)%5;else if(dir==WIFI_DOWN)a->row=(a->row+1)%5;

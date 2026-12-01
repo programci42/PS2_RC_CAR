@@ -282,6 +282,18 @@ static void requestDeviceDescrptorCB(UsbdIoRequest_t *req)
 		killDevice(req->m_correspEndpoint->m_correspDevice, req->m_correspEndpoint);
 		return;
 	}
+	desc = dev->m_staticDeviceDescPtr;
+	/* A successful transfer can still contain an incomplete or malformed header.
+	 * Never set endpoint zero's packet size from bytes the device did not return. */
+	if (req->m_transferedBytes < 8 || desc->bLength < sizeof(UsbDeviceDescriptor) ||
+	    desc->bDescriptorType != USB_DT_DEVICE ||
+	    (desc->bMaxPacketSize0 != 8 && desc->bMaxPacketSize0 != 16 &&
+	     desc->bMaxPacketSize0 != 32 && desc->bMaxPacketSize0 != 64) ||
+	    (dev->m_isLowSpeedDevice && desc->bMaxPacketSize0 != 8)) {
+		usbdTraceEnumeration(dev, 3, 255);
+		killDevice(dev, req->m_correspEndpoint);
+		return;
+	}
 	if ( req->m_transferedBytes >= sizeof(UsbDeviceDescriptor) )
 	{
 		dev->m_fetchDescriptorCounter = 0;

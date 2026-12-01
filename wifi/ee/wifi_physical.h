@@ -1,3 +1,6 @@
+#ifndef WIFI_SCAN_LOG
+#define WIFI_SCAN_LOG(list,why) ((void)0) /* #4374: wifi.c logs scan results */
+#endif
 #include "wifi_i18n.h"
 /* SPDX-License-Identifier: MIT. Native physical-radio client, no sample SSIDs. */
 #include "rtl_wire.h"
@@ -27,7 +30,17 @@ static unsigned handshake_restarts;
 static unsigned management_attempts,join_tx,join_rx,join_ap_rx;
 static uint32_t physical_ap_seen,physical_keepalive_at;
 static unsigned assoc_seen,assoc_to_us,auth_seen;
-static void physical_message(const char *s){snprintf(app.message,sizeof(app.message),"%s",s);app.dirty=1;}
+static void physical_info(const char *message){
+#ifdef WIFI_PHYSICAL_INFO
+    WIFI_PHYSICAL_INFO(message);
+#else
+    (void)message;
+#endif
+}
+static void physical_message(const char *s){
+    if(strcmp(app.message,s))physical_info(s);
+    snprintf(app.message,sizeof(app.message),"%s",s);app.dirty=1;
+}
 static void physical_stop(void){physical_phase=PH_IDLE;queued.length=0;queued_kind=0;mic_report_pending=0;rtl_supplicant_clear(&supplicant);memset(&dhcp,0,sizeof(dhcp));rtl_http_close_all(&http);file_service.upload.active=0;memset(&http,0,sizeof(http));robot.web=0;}
 static void physical_failure(const char *s){unsigned i=app.active_ap;physical_stop();wifi_app_failure(&app,physical_ticket,s);
     if(i<app.scan.count&&app.known[i]&&reconnect_attempts<6){unsigned wait=1000u<<(reconnect_attempts>4?4:reconnect_attempts);reconnect_pending=1;reconnect_at=physical_now+wait;reconnect_attempts++;}}
@@ -66,6 +79,7 @@ static void physical_join_start(uint32_t now){
     management_attempts=1;join_tx=join_rx=join_ap_rx=0;
     assoc_seen=assoc_to_us=auth_seen=0;
     if(rtl_tkip_guard_blocked(&tkip_guard,now)){physical_failure(WIFI_TR("TKIP MIC protection: retry after 60 seconds."));return;}
+    physical_info("Wi-Fi: preparing WPA2 nonce");
     {int seed_result=rtl_nonce_next("mc0:/RTL_WIFI/SEED.DAT",nonce);
     if(seed_result){
         physical_failure(rtl_nonce_error(seed_result));return;
@@ -77,6 +91,18 @@ static void physical_join_start(uint32_t now){
     wipe(nonce,sizeof(nonce));physical_channel=ap->channel;physical_phase=PH_AUTH_SET;physical_deadline=now;
     physical_message(WIFI_TR("Setting channel; preparing to join access point..."));
 }
+/* 0.4.78 (ChatGPT #4067): every frame was sent at 1 Mbps CCK (the RPC always passed
+   rate 0), so ~450 kbit/s was the ceiling and relay replies queued behind camera data
+   inside the adapter. Online, protected data now goes at 11g OFDM 6 Mbps when the AP
+   advertises it (rtl_wire.c path "fast"). Safety: if >=12 frames were sent at 6 Mbps
+   and no TCP peer acknowledged anything for 5 s, this connection falls back to 1 Mbps
+   and the log says so. */
+static unsigned phy_fast,phy_fallen,phy_tx_since_rx;static uint32_t phy_data_rx_at;
+static unsigned physical_tx_rate(void){
+    return phy_fast&&physical_phase==PH_ONLINE&&app.active_ap<app.scan.count&&app.scan.ap[app.active_ap].ofdm6?4:0;}
+static void physical_rate_check(uint32_t now){static unsigned seen;
+    if(http.peer_progress!=seen){seen=http.peer_progress;phy_data_rx_at=now;phy_tx_since_rx=0;}
+    if(phy_fast&&phy_tx_since_rx>=12&&(uint32_t)(now-phy_data_rx_at)>5000){phy_fast=0;phy_fallen=1;}}   /* wifi.c logs it */
 static int physical_ethernet_tx(const uint8_t *p,unsigned n,unsigned kind){
     uint8_t header[24],plain[1514];int len;
     if(n<14||n>1514||queued.length)return -1;
@@ -205,14 +231,14 @@ static void physical_sent(int result,unsigned kind,uint32_t now){
     if(physical_phase==PH_AUTH||physical_phase==PH_ASSOC)physical_deadline=now+5000;
 }
 static void physical_tick(uint32_t now){
-    physical_now=now;
+    physical_now=now;physical_rate_check(now);
     wifi_files_tick(&file_service,now);
     if(physical_phase==PH_ONLINE){
         if((int32_t)(now-physical_ap_seen)>60000){physical_failure(WIFI_TR("No access-point data for 60 seconds; reconnecting."));return;}
         if(!queued.length&&(int32_t)(now-physical_keepalive_at)>=0&&dhcp.gateway[0]){uint8_t p[42]={0};physical_keepalive_at=now+15000;memset(p,255,6);memcpy(p+6,physical_mac,6);p[12]=8;p[13]=6;p[15]=1;p[16]=8;p[18]=6;p[19]=4;p[21]=1;memcpy(p+22,physical_mac,6);memcpy(p+28,dhcp.ip,4);memcpy(p+38,dhcp.gateway,4);physical_ethernet_tx(p,sizeof(p),1);}
     }
     if(physical_ticket!=app.ticket&&physical_phase!=PH_IDLE){physical_stop();return;}
-    if((physical_phase==PH_SCAN||physical_phase==PH_SCAN_SET)&&(int32_t)(now-physical_scan_limit)>=0){physical_phase=PH_IDLE;wifi_app_scan(&app,physical_ticket,&physical_scan,0);physical_message(WIFI_TR("Scan timed out; driving remains active. L2: rescan."));if(app.error_sink)app.error_sink(app.error_context,WIFI_TR("SSID scan reached the 30-second limit."));return;}
+    if((physical_phase==PH_SCAN||physical_phase==PH_SCAN_SET)&&(int32_t)(now-physical_scan_limit)>=0){physical_phase=PH_IDLE;WIFI_SCAN_LOG(&physical_scan,"timeout");wifi_app_scan(&app,physical_ticket,&physical_scan,0);physical_message(WIFI_TR("Scan timed out; driving remains active. L2: rescan."));if(app.error_sink)app.error_sink(app.error_context,WIFI_TR("SSID scan reached the 30-second limit."));return;}
     if(mic_report_pending&&!queued.length&&supplicant.state==RTL_WPA_ONLINE){
         uint8_t frame[113];int len;unsigned kind=mic_report_pending==2?5:4;
         memcpy(frame,supplicant.ap,6);memcpy(frame+6,physical_mac,6);frame[12]=0x88;frame[13]=0x8e;
@@ -222,7 +248,7 @@ static void physical_tick(uint32_t now){
     }
     if(physical_phase==PH_SCAN&&(int32_t)(now-physical_deadline)>=0){
         if(physical_scan_resume){physical_channel=physical_scan_resume++;if(physical_channel==physical_preferred_channel)physical_channel=physical_scan_resume++;}else physical_channel++;
-        if(physical_channel>13){physical_phase=PH_IDLE;wifi_app_scan(&app,physical_ticket,&physical_scan,0);}
+        if(physical_channel>13){physical_phase=PH_IDLE;WIFI_SCAN_LOG(&physical_scan,"all channels");wifi_app_scan(&app,physical_ticket,&physical_scan,0);}
         else physical_phase=PH_SCAN_SET;
     }
     if((physical_phase==PH_AUTH||physical_phase==PH_ASSOC||physical_phase==PH_WPA)&&
@@ -248,6 +274,7 @@ static void physical_tick(uint32_t now){
     if((physical_phase==PH_PROBE||physical_phase==PH_ONLINE)&&!queued.length){uint8_t p[42];int len=rtl_acd_tx(&acd,now,p,sizeof(p));
         if(len>0){physical_ethernet_tx(p,len,1);if(acd.ready&&physical_phase==PH_PROBE){uint32_t seed;memcpy(&seed,supplicant.snonce+8,4);
             if(memcmp(dhcp.ip,acd.ip,4)){memcpy(dhcp.ip,acd.ip,4);dhcp.lease_seconds=0xffffffffu;}
+            phy_fast=1;phy_tx_since_rx=0;phy_data_rx_at=now;
             rtl_http_init(&http,physical_mac,dhcp.ip,seed);http.control=robot_web;http.control_context=&robot;http.files=file_service.io.stat?&file_service:0;physical_phase=PH_ONLINE;physical_ap_seen=now;physical_keepalive_at=now+15000;
             if(physical_http_setup){physical_http_setup(&http);}reconnect_pending=reconnect_attempts=0;
             wifi_app_bound(&app,physical_ticket,dhcp.ip,dhcp.mask,dhcp.gateway);physical_message(static_fallback?WIFI_TR("Static IP occupied; connected with DHCP. HTTP ready."):WIFI_TR("Connected. HTTP server ready."));}}

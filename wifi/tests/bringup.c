@@ -9,6 +9,7 @@ static unsigned int checks;
 typedef struct {
     uint8_t reg[65536],ram[32768],llt[256];unsigned int calls,writes,ram_bytes,delays;
     unsigned int fail_at,short_at;int stall,old_fw;
+    unsigned int early_total; /* P-025: chip latches the checksum with the last firmware byte */
 } Model;
 static void init(Model *m){
     memset(m,0,sizeof(*m));m->reg[0xf3]=8;m->reg[4]=2;
@@ -29,6 +30,7 @@ static int control(void *ctx,const RtlRequest *q,uint8_t *p){
         page=m->reg[0x82]&7;CHECK((m->reg[0x80]&1)!=0);
         CHECK(page*4096+a-0x1000+n<=sizeof(m->ram));
         memcpy(m->ram+page*4096+a-0x1000,p,n);m->ram_bytes+=n;
+        if(m->early_total&&m->ram_bytes==m->early_total&&m->stall!=4)m->reg[0x80]|=4;
     }else{
         uint8_t old=m->reg[0x80];
         for(i=0;i<n;i++)m->reg[a+i]=p[i];
@@ -40,7 +42,7 @@ static int control(void *ctx,const RtlRequest *q,uint8_t *p){
             /* Real MCUFWDL checksum report is write-one-to-clear. */
             m->reg[a]=(uint8_t)((p[0]&~4)|(old&4));
             if(p[0]&4)m->reg[a]&=~4;
-            if((old&1)&&!(p[0]&1)&&m->ram_bytes&&m->stall!=4)m->reg[a]|=4;
+            if(!m->early_total&&(old&1)&&!(p[0]&1)&&m->ram_bytes&&m->stall!=4)m->reg[a]|=4;
             if((p[0]&2)&&m->ram_bytes&&m->stall!=5)m->reg[a]|=0x40;
         }
     }
@@ -63,6 +65,8 @@ int main(int argc,char **argv){
     for(i=0;i<248;i++)CHECK(m->llt[i]==i+1);
     CHECK(m->llt[248]==255&&m->llt[249]==250&&m->llt[254]==255&&m->llt[255]==249);
     CHECK(m->reg[0x214]==8&&m->reg[0x200]==9&&m->reg[0x202]==231);
+    /* P-025: checksum already latched by the final firmware write must survive download-disable. */
+    init(m);m->early_total=(unsigned int)size-32;CHECK(run(m,fw,(size_t)size,&r)==0&&r.stage==RTL_BOOT_COMPLETE);
     /* Every individual USB call must stop the sequence on error/short count. */
     for(mode=0;mode<2;mode++)for(i=1;i<=calls;i++){
         init(m);if(mode)m->short_at=i;else m->fail_at=i;

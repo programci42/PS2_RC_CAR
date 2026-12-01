@@ -286,7 +286,11 @@ static void killEndpoint(UsbdEndpoint_t *ep)
 			ep->m_ioReqListStart = req->m_next;
 		freeIoRequest(req);
 	}
-	removeEndpointFromQueue(ep, ep->m_correspDevice->m_isLowSpeedDevice);
+	/* 0.4.54 (P-026): the device may already be freed when the 200 ms retirement
+	 * timer fires (USB unplug -> IOP crash: Wi-Fi RPC timeout, no gamepad, no
+	 * memory card). Same call as before, unconditionally; only the low-speed flag
+	 * now comes from the endpoint's own OHCI descriptor (set from the device at open). */
+	removeEndpointFromQueue(ep, (hcEd->m_hcArea.asu32 & HCED_SPEED) != 0);
 	if ( ep->m_inTdQueue != NOTIN_QUEUE )
 	{
 		if ( ep->m_busyNext )

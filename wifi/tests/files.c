@@ -56,6 +56,12 @@ int files_test(void){char path[WF_PATH],target[1024];unsigned i,before;unsigned 
  {const char*bad[]={"host:/x","mc0:/../BOOT","mc1:/a/%2e%2e/b","mass:/x%00y","mc0:/a%5Cb","mc0:/a:b","mc0:/a*","mc0:/%ZZ","mc0:/12345678901234567890123456789012"};for(i=0;i<sizeof(bad)/sizeof(*bad);i++)T(wifi_files_path(bad[i],path)<0);}
  T(req("/?ls=mc0")==200&&strstr(out,"test.txt")&&strstr(out,"wifi.elf"));T(req("/?ls=mc1")==200);T(req("/?ls=mass")==200);
  add("mc0:/Wifi/<x>&.txt",0,"safe",4);T(req("/?ls=mc0")==200&&strstr(out,"&lt;x&gt;&amp;.txt")&&!strstr(out,"<x>"));
+ /* ismail #4292 explorer: one folder as JSON, names escaped, protected files flagged, folders marked. */
+ add("mc0:/Wifi/q\"b.txt",0,"x",1);T(req("/?dir=mc0:/Wifi")==200&&strstr(out,"\"path\":\"mc0:/Wifi\"")&&strstr(out,"{\"n\":\"test.txt\",\"s\":6,\"d\":0,\"p\":0}")&&strstr(out,"\"n\":\"q\\\"b.txt\"")&&strstr(out,"\"n\":\"<x>&.txt\""));
+ T(strstr(out,"\"n\":\"wifi.elf\"")&&strstr(strstr(out,"\"n\":\"wifi.elf\""),"\"p\":1"));T(req("/?dir=mc0")==200&&strstr(out,"\"n\":\"Wifi\"")&&strstr(strstr(out,"\"n\":\"Wifi\""),"\"d\":1"));
+ add("mc0:/Wifi/bilinenaglar.csv",0,"a;b",3);before=removed;T(req("/?del=mc0:/Wifi/bilinenaglar.csv")==403&&find("mc0:/Wifi/bilinenaglar.csv")>=0&&removed==before);
+ T(req("/?dir=mc0:/Wifi")==200&&strstr(strstr(out,"\"n\":\"bilinenaglar.csv\""),"\"p\":1"));
+ T(req("/?dir=mc0:/Wifi/test.txt")==409);T(req("/?dir=mc0:/Yok")==404);T(req("/?dir=c:/x")==400);
  T(req("/?view=mc0:/Wifi/test.txt")==200&&!strcmp(out,"hello\n"));
  for(i=0;i<sizeof(binary);i++){binary[i]=i;}add("mass:/binary.bin",0,binary,sizeof(binary));T(req("/?download=mass:/binary.bin")==200&&!memcmp(out,binary,sizeof(binary)));T(req("/?view=mass:/binary.bin")==200&&strstr(out,"00000000  00 01 02 03")&&strstr(out,"00002700"));
  add("mc1:/pic.png",0,"PNG",3);T(req("/?view=mc1:/pic.png")==200&&strstr(out,"<img src=\"/?raw=mc1:/pic.png\""));add("mass:/clip.mp4",0,"MP4",3);T(req("/?view=mass:/clip.mp4")==200&&strstr(out,"<video")&&strstr(out,"controls"));
@@ -95,11 +101,11 @@ int files_test(void){char path[WF_PATH],target[1024];unsigned i,before;unsigned 
   wifi_runtime_init(&reloaded,&fs,&robot,0);T(reloaded.program.config.left==2&&reloaded.program.config.right==3&&!reloaded.config_error);
   http_runtime=&rt;transport("GET /settings HTTP/1.1\r\n\r\n",0,0,0,0);T(strstr(out,"200 OK")&&strstr(out,"\"bindings\""));http_runtime=0;
   {int id=find(rt.settings);add("mc0:/Wifi/ayarlar.json.bak",0,nodes[id].data,nodes[id].size);nodes[id].data[0]='!';wifi_runtime_init(&reloaded,&fs,&robot,0);T(reloaded.config_error&&reloaded.program.config.left==2);nodes[id].data[0]='{';}
-  wifi_runtime_clock(&rt,1704067200,0);wifi_runtime_error(&rt,1000,"USB error\r\nfake entry");wifi_runtime_tick(&rt,2000);T(!rt.queued&&!rt.log_failed&&rt.log_bytes>0);
-  T(req("/?view=mc0:/Wifi/wifi.log")==200&&strstr(out,"2024-01-01T00:00:01Z")&&strstr(out,"USB error  fake entry"));
+  wifi_runtime_clock(&rt,1704067200,0);wifi_runtime_info(&rt,500,"USB attached");wifi_runtime_error(&rt,1000,"USB error\r\nfake entry");wifi_runtime_tick(&rt,2000);T(!rt.queued&&!rt.log_failed&&rt.log_bytes>0);
+  T(req("/?view=mc0:/Wifi/wifi.log")==200&&strstr(out,"2024-01-01T00:00:01Z, ")&&strstr(out,", INFO USB attached")&&strstr(out,", ERROR USB error  fake entry"));
   i=find(rt.log);nodes[i].size=WIFI_LOG_LIMIT;wifi_runtime_tick(&rt,3599999);T(!rt.log_warning);deletes=removed;wifi_runtime_tick(&rt,3600000);T(rt.log_warning&&rt.log_bytes==WIFI_LOG_LIMIT&&removed==deletes);
   T(wifi_runtime_api(&rt,"GET","/telemetry",get,0,0,3600001,reply,sizeof(reply))==200&&strstr(reply,"\"logWarning\":1")&&strstr(reply,"\"battery\":null"));
-  robot.applied=1;for(i=0;i<20;i++)wifi_runtime_error(&rt,3600002,"deferred fault");wifi_runtime_tick(&rt,3602000);T(rt.queued==16&&rt.dropped==4);robot.applied=0;wifi_runtime_tick(&rt,3602001);T(!rt.queued&&rt.log_warning&&removed==deletes);
+  robot.applied=1;for(i=0;i<WIFI_LOG_QUEUE+4;i++)wifi_runtime_error(&rt,3600002,"deferred fault");wifi_runtime_tick(&rt,3602000);T(rt.queued==WIFI_LOG_QUEUE&&rt.dropped==4);robot.applied=0;wifi_runtime_tick(&rt,3602001);T(rt.queued<WIFI_LOG_QUEUE&&rt.log_warning&&removed==deletes);
   T(wifi_runtime_api(&rt,"POST","/settings",header,(uint8_t*)"{}",2,3603000,reply,sizeof(reply))==422);
   fail_write=1;T(wifi_runtime_api(&rt,"POST","/settings",header,(uint8_t*)json,length,3603001,reply,sizeof(reply))==507&&rt.queued);fail_write=0;
  }

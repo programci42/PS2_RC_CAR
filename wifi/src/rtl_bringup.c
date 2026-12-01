@@ -142,7 +142,12 @@ static int run(Boot *b,const uint8_t *fw,size_t size){
         }
         fw+=n;size-=n;
     }
-    DO(modify(b,0x0080,1,1,0));DO(writeval(b,0x0081,1,0));
+    /* 0.4.52 (#3892-#3896, P-025): bit 2 (checksum report) is write-one-to-clear
+       (we clear it the same way before the download). If the chip latched the
+       checksum with the last firmware byte, writing the read value back erased
+       it and the poll below timed out (stage 7, code -6, reg 0080=00030000).
+       Write 0 to bit 2 when disabling the download: safe in every model. */
+    DO(modify(b,0x0080,1,1|4,0));DO(writeval(b,0x0081,1,0));
     b->r->stage=RTL_BOOT_CHECKSUM;
     DO(poll(b,0x0080,4,4,1,1000,5));
     DO(modify(b,0x0080,4,0x40,2));

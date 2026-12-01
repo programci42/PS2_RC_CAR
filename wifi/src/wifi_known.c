@@ -11,7 +11,11 @@ static size_t row_password(const uint8_t*p,size_t n,size_t sep,uint8_t last[4],u
  if(k>sep+1&&end-k<sizeof(ip)){memcpy(ip,p+k,end-k);ip[end-k]=0;if(!strcmp(ip,"0.0.0.0")||!wifi_ip_parse(ip,last))end=k-1;}
  return end-sep-1;
 }
-static int known_scan(const uint8_t *csv,size_t n,const RtlScanList *scan,unsigned *selected,uint8_t *pmk,uint8_t *flags){
+/* ismail #4374: the phone hotspot is always the first choice; other known
+   networks keep CSV row order. The CSV file itself is never reordered. */
+const char WIFI_PREFERRED_SSID[]="ismail";
+static int is_preferred(const uint8_t*ssid,unsigned n){return n==sizeof(WIFI_PREFERRED_SSID)-1&&!memcmp(ssid,WIFI_PREFERRED_SSID,n);}
+static int known_scan(const uint8_t *csv,size_t n,const RtlScanList *scan,unsigned *selected,uint8_t *pmk,uint8_t *flags,int only_preferred){
     size_t start=0,end,sep,len,pass;unsigned i;int matches=0;
     if(!csv||!scan||n>4096||scan->count>RTL_SCAN_CAPACITY)return -1;
     if(pmk)memset(pmk,0,32);
@@ -20,7 +24,7 @@ static int known_scan(const uint8_t *csv,size_t n,const RtlScanList *scan,unsign
     while(start<n){
         end=start;while(end<n&&csv[end]!='\n')end++;
         len=end-start;if(len&&csv[start+len-1]=='\r')len--;
-        if(len&&csv[start]!='#'){
+        if(len&&csv[start]!='#'&&(!only_preferred||(memchr(csv+start,';',len)&&is_preferred(csv+start,(unsigned)((const uint8_t*)memchr(csv+start,';',len)-(csv+start)))))){
             for(sep=0;sep<len&&csv[start+sep]!=';';sep++);
             if(sep>0&&sep<=32&&sep<len){
                 {uint8_t last[4],manual[4];pass=row_password(csv+start,len,sep,last,manual);}
@@ -64,9 +68,16 @@ int wifi_known_save(WifiFiles*f,const char*path,const uint8_t*ssid,unsigned sl,c
 }
 int wifi_known_select(const uint8_t *csv,size_t n,const RtlScanList *scan,unsigned *selected,uint8_t pmk[32]){
     if(!selected||!pmk)return -1;
-    return known_scan(csv,n,scan,selected,pmk,0);
+    {int r=known_scan(csv,n,scan,selected,pmk,0,1);if(r!=0)return r;}
+    return known_scan(csv,n,scan,selected,pmk,0,0);
+}
+int wifi_known_preferred(const uint8_t *csv,size_t n,const RtlScanList *scan){
+    uint8_t flags[RTL_SCAN_CAPACITY];unsigned i;
+    if(known_scan(csv,n,scan,0,0,flags,1)<=0)return -1;
+    for(i=0;i<scan->count;i++)if(flags[i])return (int)i;
+    return -1;
 }
 int wifi_known_mark(const uint8_t *csv,size_t n,const RtlScanList *scan,uint8_t flags[RTL_SCAN_CAPACITY]){
     if(!flags)return -1;
-    return known_scan(csv,n,scan,0,0,flags);
+    return known_scan(csv,n,scan,0,0,flags,0);
 }

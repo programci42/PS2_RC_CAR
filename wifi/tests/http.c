@@ -42,6 +42,53 @@ static void methods(void){
         if(k==6){H(h.peer_ip[3]==2&&h.requests==0);}if(k==7){H(h.peer_ip[3]==1&&!h.client[1].state&&h.requests==1);}
     }
 }
+/* 0.4.56: response data uses a sliding window (go-back-N). Checks: several
+   segments leave before an ACK, a lost segment is resent after the timeout,
+   the client reassembles the exact page, and a stop-and-wait client still works. */
+static unsigned window_run(int delayed_acks,int drop_second,char*page,unsigned*max_burst){
+    static RtlHttp h;unsigned char f[1514],out[1514];unsigned n,used=0,burst=0,data_seen=0,round;unsigned long server,seq,expect;uint32_t now=2;int len;
+    const char*req="GET /tools HTTP/1.1\r\n\r\n";static WifiFiles files;
+    rtl_http_init(&h,mac,ip,77);n=packet(f,500,0,2,0,1460);rtl_http_rx(&h,f,n,0);H(rtl_http_tx(&h,0,out,sizeof(out))==58);server=u32(out+38)+1;
+    memset(&files,0,sizeof(files));h.files=&files;
+    n=packet(f,501,server,24,req,0);rtl_http_rx(&h,f,n,1);seq=501+strlen(req);expect=server;*max_burst=0;
+    for(round=0;round<4000&&!h.responses;round++){
+        len=rtl_http_tx(&h,now,out,sizeof(out));
+        if(len>0){unsigned dl;unsigned long s0;verify(out,len);dl=len-54;s0=u32(out+38);
+            if(!dl&&!(out[47]&1)){now+=1;continue;}             /* pure ACK of the request */
+            burst++;if(burst>*max_burst)*max_burst=burst;data_seen++;
+            if(drop_second&&data_seen==2){now+=1;continue;}    /* lost on the air */
+            if(s0==expect){memcpy(page+used,out+54,dl);used+=dl;expect+=dl+!!(out[47]&1);}  /* in order only */
+            if(delayed_acks&&burst<3&&!(out[47]&1)){now+=1;continue;}
+        }else now+=(len==0&&!burst)?400:1;                    /* idle: let the retransmit timer run */
+        n=packet(f,seq,expect,16,0,0);rtl_http_rx(&h,f,n,now);burst=0;now+=2;
+    }
+    H(h.responses==1);page[used]=0;return used;
+}
+/* 0.4.75: a control/status reply is sent before a camera stream; streams take turns. */
+static int fake_read(void*s,uint32_t off,void*o,unsigned n){(void)s;(void)off;memset(o,'v',n);return (int)n;}
+static void priority_test(void){static RtlHttp h;unsigned char out[1514];static int dummy;int len,i;
+    const unsigned slot[3]={0,5,2},port[3]={41000,42000,43000};
+    rtl_http_init(&h,mac,ip,1);
+    for(i=0;i<3;i++){RtlHttpClient*c=&h.client[slot[i]];c->state=3;c->mss=1460;c->window=65535;c->port=port[i];
+        memcpy(c->ip,"\xc0\x00\x02\x01",4);memcpy(c->mac,remote,6);c->next=c->unacked=1000;}
+    for(i=0;i<3;i+=2){h.client[slot[i]].resource.stream=&dummy;h.client[slot[i]].resource.read=fake_read;h.client[slot[i]].response_size=100000;}
+    strcpy(h.client[5].response,"HTTP/1.1 200 OK\r\n\r\n{}");h.client[5].response_size=strlen(h.client[5].response);
+    len=rtl_http_tx(&h,1,out,sizeof(out));H(len>54&&u16(out+36)==42000);   /* control first although it is in slot 5 */
+    len=rtl_http_tx(&h,2,out,sizeof(out));H(len>54&&u16(out+36)==41000);
+    len=rtl_http_tx(&h,3,out,sizeof(out));H(len>54&&u16(out+36)==43000);                  /* streams alternate */
+    len=rtl_http_tx(&h,4,out,sizeof(out));H(len>54&&u16(out+36)==41000);
+}
+static void window_test(void){
+    static char a[32768],b[32768],c[32768];unsigned na,nb,nc,ba,bb,bc;char*body;unsigned long length;
+    na=window_run(0,0,a,&ba);           /* ACK after every segment (old client behaviour) */
+    nb=window_run(1,0,b,&bb);           /* ACK every 3 segments: window must keep several in flight */
+    nc=window_run(1,1,c,&bc);           /* second data segment lost: go-back-N resend */
+    H(na>1000&&na==nb&&na==nc&&!memcmp(a,b,na)&&!memcmp(a,c,na));
+    H(strstr(a,"HTTP/1.0 200 OK\r\n"));body=strstr(a,"\r\n\r\n");H(body);length=strtoul(strstr(a,"Content-Length: ")+16,0,10);
+    H((unsigned long)(na-(body+4-a))==length);
+    H(ba<=1&&bb>=3);
+    printf("HTTP_WINDOW_TEST PASS bytes=%u max-in-flight=%u loss-recovered=yes\n",na,bb);
+}
 int http_test(void){static RtlHttp h;unsigned char f[1514],out[1514],saved[1514];unsigned n,i,bytes;unsigned long server,seq;int len;static char response[32768];
     rtl_http_init(&h,mac,ip,1234);n=packet(f,100,0,2,0,64);rtl_http_rx(&h,f,n,0);
     len=rtl_http_tx(&h,0,out,sizeof(out));H(len==58);verify(out,len);H(out[47]==18&&u32(out+42)==101);server=u32(out+38)+1;
@@ -56,7 +103,13 @@ int http_test(void){static RtlHttp h;unsigned char f[1514],out[1514],saved[1514]
     bytes=0;for(i=0;i<512;i++){
         len=rtl_http_tx(&h,2100+i*2000,out,sizeof(out));H(len>=54);verify(out,len);n=len-54;H(n<=64);
         memcpy(response+bytes,out+54,n);bytes+=n;server=u32(out+38)+n+!!(out[47]&1);
-        if(i==0){memcpy(saved,out,len);H(rtl_http_tx(&h,2101,out,sizeof(out))==0);H(rtl_http_tx(&h,3100,out,sizeof(out))==len&&!memcmp(saved,out,len));}
+        if(i==0){unsigned k,inflight=1;memcpy(saved,out,len);
+            /* 0.4.56 window: the next segments leave without waiting for an ACK, at most RTL_HTTP_WINDOW_SEGMENTS. */
+            H(rtl_http_tx(&h,2101,out,sizeof(out))==len&&u32(out+38)==u32(saved+38)+n);inflight++;
+            for(k=0;k<16&&rtl_http_tx(&h,2101,out,sizeof(out))>0;k++){inflight++;}
+            H(inflight==RTL_HTTP_WINDOW_SEGMENTS);
+            /* No ACK: after the timeout everything is resent from the first unacknowledged byte. */
+            H(rtl_http_tx(&h,2399,out,sizeof(out))==0);H(rtl_http_tx(&h,2400,out,sizeof(out))==len&&!memcmp(saved,out,len));}
         n=packet(f,seq,server,16,0,0);rtl_http_rx(&h,f,n,3200+i*2000);if(h.responses)break;
     }
     H(h.responses==1);response[bytes]=0;H(strstr(response,"HTTP/1.0 200 OK\r\n")&&strstr(response,"192.0.2.25")&&strstr(response,"Connection: close"));
@@ -68,5 +121,5 @@ int http_test(void){static RtlHttp h;unsigned char f[1514],out[1514],saved[1514]
     rtl_http_init(&h,mac,ip,1234);n=packet(f,1,0,2,0,512);f[50]^=1;rtl_http_rx(&h,f,n,0);H(!rtl_http_tx(&h,0,out,sizeof(out)));
     for(i=0;i<RTL_HTTP_CLIENTS;i++){n=packet(f,1,0,2,0,512);f[6]+=i;rtl_http_rx(&h,f,n,0);}H(rtl_http_tx(&h,0,out,sizeof(out))>0);
     H(!rtl_http_tx(&h,31001,out,sizeof(out)));for(i=0;i<RTL_HTTP_CLIENTS;i++)H(!h.client[i].state);
-    methods();printf("HTTP_TEST PASS checks=%u TCP-handshake-MSS-split-request-retransmit-close-checksum-bounded-HEAD-404-405\n",checks);return 0;
+    methods();window_test();priority_test();printf("HTTP_TEST PASS checks=%u TCP-handshake-MSS-split-request-retransmit-close-checksum-bounded-HEAD-404-405\n",checks);return 0;
 }

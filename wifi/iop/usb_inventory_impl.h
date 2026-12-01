@@ -1,5 +1,17 @@
 /* Descriptor-only diagnostics: never SET_CONFIGURATION or reset another LDD. */
 /* Cached descriptors only: no USB control transfers and no wait loops. */
+static void inventory_cached(UsbCachedInventory *out){
+ unsigned id;
+ memset(out,0,sizeof(*out));
+ sceUsbdDiagnosticSnapshot(out->root,5+USB_INVENTORY_MAX);
+ for(id=1;id<USB_INVENTORY_MAX;id++){
+  const unsigned char *d=(const unsigned char*)sceUsbdScanStaticDescriptor(id,0,USB_DT_DEVICE);
+  UsbCachedDevice *item=&out->device[id];
+  if(!d||d[0]<18)continue;
+  item->vid=d[8]|(d[9]<<8);item->pid=d[10]|(d[11]<<8);
+  item->present=1;sceUsbdGetDeviceLocation(id,item->path);
+ }
+}
 static void inventory_presence(UsbInventoryDevice*out,unsigned vid,unsigned pid){unsigned id;memset(out,0,sizeof(*out));
  for(id=1;id<USB_INVENTORY_MAX;id++){const unsigned char*d=(const unsigned char*)sceUsbdScanStaticDescriptor(id,0,USB_DT_DEVICE);if(!d)continue;out->config_total++;
   if(!out->present&&(unsigned)(d[8]|(d[9]<<8))==vid&&(unsigned)(d[10]|(d[11]<<8))==pid){out->id=id;out->present=1;memcpy(out->descriptor,d,18);}}

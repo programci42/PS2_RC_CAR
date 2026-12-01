@@ -6,6 +6,8 @@
 #include "wifi_version.h"
 #include "robot_web_asset.h"
 #include "relay_test_asset.h"
+#include "files_web_asset.h"
+#include "explorer_web_asset.h"
 #include <string.h>
 #include <stdio.h>
 #include <ctype.h>
@@ -31,6 +33,9 @@ static const char*field(const char*s,const char*key){const char*p=s;unsigned i;w
 static const char*reason(int code){switch(code){case 200:return "OK";case 206:return "Partial Content";case 400:return "Bad Request";case 403:return "Forbidden";case 404:return "Not Found";case 405:return "Method Not Allowed";case 409:return "Conflict";case 413:return "Content Too Large";case 416:return "Range Not Satisfiable";case 422:return "Unprocessable Content";case 428:return "Precondition Required";case 503:return "Service Unavailable";case 507:return "Insufficient Storage";default:return "Internal Server Error";}}
 #include "ps2_tools_asset.h"
 #include "wifi_i18n_asset.h"
+#include "camera_web_asset.h"
+#include "panel_ui_asset.h"
+#include "video_convert_asset.h"
 static void page(RtlHttp*h,RtlHttpClient*c,uint32_t now){
     static char body[28000];const char *status="200 OK",*title="PS2 Slim Wi-Fi",*type="text/html; charset=utf-8";int len,head=0;
     {const char*s=strchr(c->request,' '),*e=s?strchr(s+1,' '):0;unsigned i;int root=!strncmp(c->request,"GET / HTTP/1.",13)||!strncmp(c->request,"HEAD / HTTP/1.",14);
@@ -43,7 +48,21 @@ static void page(RtlHttp*h,RtlHttpClient*c,uint32_t now){
     }
     if(!strncmp(c->request,"GET /i18n.js HTTP/1.",20)){snprintf(body,sizeof(body),"window.ps2Language=\"%s\";\n%s",wifi_language?"en":"tr",WIFI_I18N_ASSET);type="application/javascript; charset=utf-8";goto response;}
     if(!strncmp(c->request,"GET /relay-test.js HTTP/1.",26)){snprintf(body,sizeof(body),"%s",RELAY_TEST_ASSET);type="application/javascript; charset=utf-8";goto response;}
+    if(!strncmp(c->request,"GET /video-convert.js HTTP/1.",sizeof("GET /video-convert.js HTTP/1.")-1)){snprintf(body,sizeof(body),"%s",VIDEO_CONVERT_ASSET);type="application/javascript; charset=utf-8";goto response;}
+    if(!strncmp(c->request,"GET /panel-ui.js HTTP/1.",sizeof("GET /panel-ui.js HTTP/1.")-1)){snprintf(body,sizeof(body),"%s",PANEL_UI_ASSET);type="application/javascript; charset=utf-8";goto response;}
+    if(!strncmp(c->request,"GET /explorer.js HTTP/1.",sizeof("GET /explorer.js HTTP/1.")-1)){snprintf(body,sizeof(body),"%s",EXPLORER_WEB_ASSET);type="application/javascript; charset=utf-8";goto response;}
+    if(!strncmp(c->request,"GET /files-ui.js HTTP/1.",sizeof("GET /files-ui.js HTTP/1.")-1)){snprintf(body,sizeof(body),"%s",FILES_WEB_ASSET);type="application/javascript; charset=utf-8";goto response;}
     if(!strncmp(c->request,"GET /tools HTTP/1.",18)){snprintf(body,sizeof(body),"%s",PS2_TOOLS_ASSET);goto response;}
+    if(!strncmp(c->request,"GET /camera HTTP/1.",19)){snprintf(body,sizeof(body),"%s",CAMERA_WEB_ASSET);goto response;}
+    if(h->media){char method[8],target[128];const char*sp=strchr(c->request,' '),*ep=sp?strchr(sp+1,' '):0;
+        if(sp&&ep&&sp-c->request<8&&ep-sp-1<128){WfReply reply;int handled;memcpy(method,c->request,sp-c->request);method[sp-c->request]=0;memcpy(target,sp+1,ep-sp-1);target[ep-sp-1]=0;
+            handled=h->media(h->media_context,method,target,&reply);
+            if(handled>0){unsigned headers;head=!strcmp(method,"HEAD");
+                headers=snprintf(c->response,sizeof(c->response),"HTTP/1.0 %d %s\r\nContent-Type: %s\r\nContent-Length: %lu\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n%s\r\n",reply.status,reason(reply.status),reply.type,(unsigned long)reply.size,reply.extra);
+                c->resource=reply;c->header_size=headers;c->response_size=headers+(head?0:reply.size);if(head)release_resource(c);c->response_sent=0;c->state=3;return;}
+            if(handled<0){snprintf(body,sizeof(body),"%s",WIFI_TR("No camera image yet."));status=reply.status==503?"503 Service Unavailable":"404 Not Found";type="text/plain; charset=utf-8";goto response;}
+        }
+    }
     if(h->api){char method[8],target[256];const char*s=strchr(c->request,' '),*e=s?strchr(s+1,' '):0,*b=strstr(c->request,"\r\n\r\n");
         if(s&&e&&b&&s-c->request<8&&e-s-1<256){int code;memcpy(method,c->request,s-c->request);method[s-c->request]=0;memcpy(target,s+1,e-s-1);target[e-s-1]=0;body[0]=0;
             code=h->api(h->api_context,method,target,c->request,(const uint8_t*)b+4,c->request_size-(unsigned)(b+4-c->request),now,body,sizeof(body));
@@ -70,6 +89,7 @@ static void page(RtlHttp*h,RtlHttpClient*c,uint32_t now){
         if(end&&end-c->request-12>0&&end-c->request-12<64&&control_header(c->request)){
             memcpy(command,c->request+12,end-c->request-12);command[end-c->request-12]=0;
             result=h->control?h->control(h->control_context,command,now):-1;
+            if(!result){h->control_at=now;h->control_seq++;}
         }
         status=result==0?"200 OK":result==-1?"503 Service Unavailable":result==-2?"409 Conflict":"400 Bad Request";
         snprintf(body,sizeof(body),"%s",result==0?WIFI_TR("Command accepted."):result==-1?WIFI_TR("Relay board not ready."):result==-2?WIFI_TR("Gamepad has priority or command is stale."):WIFI_TR("Invalid control request."));type="text/plain; charset=utf-8";goto response;
@@ -97,8 +117,9 @@ void rtl_http_rx(RtlHttp*h,const uint8_t*f,unsigned n,uint32_t now){
     for(i=0;i<RTL_HTTP_CLIENTS;i++){
         RtlHttpClient*s=&h->client[i];
         if(s->state&&(uint32_t)(now-s->active)>(s->state==5?2000u:30000u))close_client(s);
-        if(!s->state||(s->state==5&&!free_slot))free_slot=s;
-        else if(s->port==be16(t)&&!memcmp(s->ip,ip+12,4)&&!memcmp(s->mac,f+6,6))c=s;
+        if(s->state&&s->port==be16(t)&&!memcmp(s->ip,ip+12,4)&&!memcmp(s->mac,f+6,6))c=s;
+        /* free: empty, then closed (5), and only last a reply already delivered (4, 0.4.75) */
+        else if(!s->state||(s->state==5&&(!free_slot||free_slot->state==4))||(s->state==4&&!free_slot))free_slot=s;
     }
     if(flags&2){
         if(flags&(1|4|16)||size)return;
@@ -110,15 +131,23 @@ void rtl_http_rx(RtlHttp*h,const uint8_t*f,unsigned n,uint32_t now){
     }
     if(!c)return;
     if(flags&4){if(seq==c->receive)close_client(c);return;}
-    if(!(flags&16)||ack!=c->next||seq!=c->receive){
+    if(!(flags&16)||seq!=c->receive||(c->state==3&&c->data_started?(uint32_t)(ack-c->unacked)>(uint32_t)(c->next-c->unacked):ack!=c->next)){
         /* No reassembly buffer: acknowledge the contiguous prefix. TCP
          * retransmission recovers out-of-order and overlapping segments. */
         if(c->state!=1)c->ack_pending=1;
         return;
     }
     c->active=now;c->window=be16(t+14);
-    if(c->unacked!=c->next){
-        c->unacked=ack;c->retries=0;
+    if(c->state==3&&c->data_started){
+        /* 0.4.56: cumulative ACK of response data (several segments in flight). */
+        uint32_t acked=ack-c->seq0;if(acked>c->response_size)acked=c->response_size;
+        if(acked>c->response_sent){c->response_sent=acked;h->peer_progress++;c->retries=0;c->rto_at=now;
+            if(c->resource.progress)c->resource.progress(c->resource.stream,c->response_sent>c->header_size?c->response_sent-c->header_size:0);}
+        if(c->sent<c->response_sent)c->sent=c->response_sent;       /* peer already had data we planned to resend */
+        c->unacked=ack;
+        if(c->fin_sent&&ack==c->next){c->state=4;h->responses++;release_resource(c);c->length=c->flags=0;}
+    }else if(c->unacked!=c->next){
+        c->unacked=ack;c->retries=0;h->peer_progress++;
         if(c->state==1)c->state=2;
         else if(c->state==3){c->response_sent+=c->length;if(c->resource.progress)c->resource.progress(c->resource.stream,c->response_sent>c->header_size?c->response_sent-c->header_size:0);if(c->flags&1){c->state=4;h->responses++;release_resource(c);}}
         c->length=c->flags=0;
@@ -134,23 +163,35 @@ void rtl_http_rx(RtlHttp*h,const uint8_t*f,unsigned n,uint32_t now){
     }else if(size){c->ack_pending=1;return;}
     if(flags&1){c->receive++;c->ack_pending=1;if(c->state==2)c->state=3;else if(c->state==4)c->state=5;}
 }
-int rtl_http_tx(RtlHttp*h,uint32_t now,uint8_t*out,unsigned cap){
-    unsigned i;for(i=0;i<RTL_HTTP_CLIENTS;i++){
-        RtlHttpClient*c=&h->client[i];uint8_t*ip=out+14,*t=out+34;unsigned len=0,flags=16,th=20,total;uint32_t seq;
-        if(!c->state)continue;
-        if((uint32_t)(now-c->active)>(c->state==5?2000u:30000u)){close_client(c);continue;}
-        if(c->unacked!=c->next){
-            if((uint32_t)(now-c->last)<(1000u<<(c->retries>2?2:c->retries)))continue;
-            if(c->retries++>=5){close_client(c);continue;}
+/* One frame for client c: >0 bytes, 0 nothing to send, -1 buffer too small. */
+static int tx_one(RtlHttp*h,RtlHttpClient*c,uint32_t now,uint8_t*out,unsigned cap){
+    {
+        uint8_t*ip=out+14,*t=out+34;unsigned len=0,flags=16,th=20,total;uint32_t seq;
+        if(!c->state)return 0;
+        if((uint32_t)(now-c->active)>(c->state==5?2000u:30000u)){close_client(c);return 0;}
+        if(c->state==3){
+            unsigned inflight,limit;
+            if(!c->data_started){c->data_started=1;c->seq0=c->next;c->sent=c->response_sent=0;c->fin_sent=0;c->rto_at=now;}
+            inflight=c->sent-c->response_sent;
+            if(inflight&&(uint32_t)(now-c->rto_at)>=(300u<<(c->retries>3?3:c->retries))){   /* go-back-N */
+                if(c->retries++>=6){close_client(c);return 0;}
+                c->sent=c->response_sent;inflight=0;c->rto_at=now;
+            }
+            limit=c->mss*RTL_HTTP_WINDOW_SEGMENTS;if(limit>c->window)limit=c->window;
+            if(c->sent<c->response_size&&inflight<limit){
+                len=c->response_size-c->sent;if(len>c->mss)len=c->mss;if(len>limit-inflight)len=limit-inflight;
+                flags=0x18;if(c->sent+len==c->response_size){flags|=1;c->fin_sent=1;}
+                seq=c->seq0+c->sent;c->offset=c->sent;c->length=len;
+                if(!inflight)c->rto_at=now;
+                c->sent+=len;if((uint32_t)(seq+len+!!(flags&1)-c->unacked)>(uint32_t)(c->next-c->unacked))c->next=seq+len+!!(flags&1);
+            }else if(c->ack_pending){seq=c->next;}
+            else return 0;
+        }else if(c->unacked!=c->next){
+            if((uint32_t)(now-c->last)<(1000u<<(c->retries>2?2:c->retries)))return 0;
+            if(c->retries++>=5){close_client(c);return 0;}
             flags=c->flags;len=c->length;seq=c->unacked;
-        }else if(c->state==3){
-            if(!c->window)continue;
-            len=c->response_size-c->response_sent;if(len>c->mss)len=c->mss;
-            if(len>c->window)len=c->window;
-            flags=0x18;if(c->response_sent+len==c->response_size)flags|=1;
-            seq=c->next;c->length=len;c->offset=c->response_sent;c->flags=flags;c->next+=len+!!(flags&1);c->retries=0;
         }else if(c->ack_pending){seq=c->next;}
-        else continue;
+        else return 0;
         if(flags&2)th=24;
         total=14+20+th+len;if(cap<total)return -1;
         memset(out,0,total);memcpy(out,c->mac,6);memcpy(out+6,h->mac,6);put16(out+12,0x800);
@@ -161,6 +202,17 @@ int rtl_http_tx(RtlHttp*h,uint32_t now,uint8_t*out,unsigned cap){
                 if(c->offset<c->header_size){copied=c->header_size-c->offset;if(copied>len)copied=len;memcpy(t+th,c->response+c->offset,copied);}
                 if(copied<len&&c->resource.read(c->resource.stream,c->offset+copied-c->header_size,t+th+copied,len-copied)!=(int)(len-copied)){close_client(c);return 0;}
             }else memcpy(t+th,c->response+c->offset,len);}
-        put16(t+16,tcpcheck(ip,t,th+len));c->last=now;c->ack_pending=0;return total;
-    }return 0;
+        put16(t+16,tcpcheck(ip,t,th+len));c->last=now;c->ack_pending=0;return (int)total;
+    }
+}
+/* 0.4.75 (ChatGPT #4055: relay confirmation 109 ms idle -> 335 ms with live video
+   and sound): control, status and page replies and bare ACKs go first; camera and
+   file streams share what is left in turn instead of slot 0 always winning. */
+int rtl_http_tx(RtlHttp*h,uint32_t now,uint8_t*out,unsigned cap){
+    unsigned i,k;int r;
+    for(i=0;i<RTL_HTTP_CLIENTS;i++){RtlHttpClient*c=&h->client[i];
+        if(c->state&&!(c->state==3&&c->resource.stream)&&(r=tx_one(h,c,now,out,cap))!=0)return r;}
+    for(k=0;k<RTL_HTTP_CLIENTS;k++){i=(h->media_turn+k)%RTL_HTTP_CLIENTS;
+        if(h->client[i].state==3&&h->client[i].resource.stream&&(r=tx_one(h,&h->client[i],now,out,cap))!=0){h->media_turn=i+1;return r;}}
+    return 0;
 }

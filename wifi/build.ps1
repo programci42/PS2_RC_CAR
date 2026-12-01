@@ -1,4 +1,4 @@
-param([switch]$WifiFlowTests,[switch]$PhysicalNetworkTest)
+param([switch]$WifiFlowTests,[switch]$PhysicalNetworkTest,[switch]$CandidateOnly)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $releaseVersion=([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'VERSION'))).Trim()
@@ -53,3 +53,21 @@ Copy-Item -LiteralPath RELEASE_README_EN.txt -Destination Release\README.txt -Fo
 $knownPath=Join-Path $PSScriptRoot 'Release/bilinenaglar.csv'
 if(!(Test-Path -LiteralPath $knownPath)){[IO.File]::WriteAllText($knownPath,"SSID;Sifre`r`n",[Text.Encoding]::UTF8)}
 Get-FileHash dist\*.elf -Algorithm SHA256 | Format-Table -AutoSize
+# ismail #3821 (14.11.2026): the delivered build is ALWAYS
+#   C:\ps2dev\projeler\rtl8192cu-test\Release\Wifi.elf (+ Surum.txt, SHA256SUMS)
+# ismail #3819: every version is also kept as Derlemeler\Wifi-0-4-NN.elf.
+# Private Release files there (Wifi.seed, bilinenaglar.csv) are never touched.
+$deliver='C:\ps2dev\projeler\rtl8192cu-test'
+$elf=Join-Path $PSScriptRoot 'Release\Wifi.elf'
+$named='Wifi-'+($releaseVersion -replace '\.','-')+'.elf'
+New-Item -ItemType Directory -Path (Join-Path $deliver 'Derlemeler') -Force | Out-Null
+Copy-Item -LiteralPath $elf -Destination (Join-Path $deliver ('Derlemeler\'+$named)) -Force
+if($CandidateOnly){
+    Write-Host ('Built candidate '+$releaseVersion+' -> '+$deliver+'\Derlemeler\'+$named)
+    return
+}
+Copy-Item -LiteralPath $elf -Destination (Join-Path $deliver 'Release\Wifi.elf') -Force
+[IO.File]::WriteAllText((Join-Path $deliver 'Release\Surum.txt'),$releaseVersion+"`r`n")
+$hash=(Get-FileHash -LiteralPath $elf -Algorithm SHA256).Hash.ToLower()
+[IO.File]::WriteAllText((Join-Path $deliver 'Release\SHA256SUMS'),$hash+'  Wifi.elf'+"`n")
+Write-Host ('Delivered '+$releaseVersion+' -> '+$deliver+'\Release\Wifi.elf and Derlemeler\'+$named)

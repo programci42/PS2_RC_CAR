@@ -222,3 +222,34 @@ include/relay_test_asset.h: web/relay-test.js tools/build-web-assets.cjs
 src/rtl_http.o: include/relay_test_asset.h
 
 iop/rtl8192cu_wifi.irx: iop/imports.lst iop/irx_imports.h
+
+# 0.4.39 PS3 Eye camera (14.11.2026, #3811)
+rtl8192cu-wifi.elf: src/cam_jpeg.o src/cam_avi.o ps3eye_irx.o
+src/cam_jpeg.o: include/cam_jpeg.h
+src/cam_avi.o: include/cam_avi.h
+ee/wifi.o: ee/camera.h include/cam_jpeg.h include/cam_avi.h iop/ps3eye/ps3eye_rpc.h
+src/rtl_http.o: include/camera_web_asset.h
+include/camera_web_asset.h: web/camera.html tools/build-web-assets.cjs
+	node tools/build-web-assets.cjs
+iop/ps3eye/ps3eye.irx: iop/ps3eye/ps3eye_irx.c iop/ps3eye/imports.lst iop/ps3eye/ps3eye_rpc.h
+	$(MAKE) -C iop/ps3eye
+ps3eye_irx.c: iop/ps3eye/ps3eye.irx
+	bin2c $< $@ ps3eye_irx
+rtl8192cu-wifi.elf: src/cam_frame.o
+src/cam_frame.o: include/cam_frame.h
+# 0.4.98 R1 camera GIF (ismail #4575)
+rtl8192cu-wifi.elf: src/cam_gif.o
+src/cam_gif.o: include/cam_gif.h
+ee/wifi.o: include/cam_gif.h
+ee/wifi.o: include/cam_frame.h tests/native_jobs.h
+
+# 1.11.2026 rtl8192cu-test 0.4.38: file transfer UI (merged 14.11.2026)
+include/files_web_asset.h: web/files.js tools/build-web-assets.cjs
+	node tools/build-web-assets.cjs
+src/rtl_http.o: include/files_web_asset.h
+# 0.4.92 file explorer (ismail #4292)
+include/explorer_web_asset.h: web/explorer.js tools/build-web-assets.cjs
+	node tools/build-web-assets.cjs
+src/rtl_http.o: include/explorer_web_asset.h
+include/wifi_i18n_asset.h: web/explorer.js
+include/wifi_i18n_asset.h: web/files.js

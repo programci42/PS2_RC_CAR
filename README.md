@@ -4,7 +4,7 @@
 
 A real **PlayStation 2 Slim** controls a four-motor robot over **USB Wi-Fi**, serves its own browser interface and accepts a DualShock gamepad. A custom RTL8192CU driver takes the console from USB attachment to real WPA2 networking, DHCP, ping and HTTP. No PC is required during normal driving.
 
-**[Download Wifi.elf 0.4.37](wifi/Release/Wifi.elf)** · [Quick start](wifi/RELEASE_README_EN.txt) · [Architecture](docs/en/WIFI_ARCHITECTURE.md) · [HTTP API](docs/en/WIFI_API.md) · [Validation](docs/en/WIFI_VALIDATION.md) · [Screenshots](docs/screenshots/wifi/README.md)
+**[Download Wifi.elf 0.4.107](wifi/Release/Wifi.elf)** · [Quick start](wifi/RELEASE_README_EN.txt) · [Architecture](docs/en/WIFI_ARCHITECTURE.md) · [HTTP API](docs/en/WIFI_API.md) · [Validation](docs/en/WIFI_VALIDATION.md) · [Screenshots](docs/screenshots/wifi/README.md)
 
 The integrated application lives in **[`wifi/`](wifi/)**. Root-level `role.elf` and its source preserve the earlier wired robot project. Its older controls, wiring and screenshots are not the current Wi-Fi release.
 
@@ -13,6 +13,25 @@ Version 0.4.31 adds saved Turkish / English selection for both TV and web UI, co
 Version 0.4.32 hardens hub status monitoring and relay recovery after runtime USB errors. [Changes and validation limits](docs/en/WIFI_0432.md)
 
 Version 0.4.37 adds targeted relay USB recovery, all-OFF synchronization after reconnection, lifecycle logging and a one-time R1 startup signal. **R1 must be physically unused for this build.** [Changes and validation limits](docs/en/WIFI_0437.md)
+
+## New since 0.4.37 (current release 0.4.107)
+
+The robot now has eyes. A **PS3 Eye USB camera** runs behind the same USB hub as the Wi-Fi adapter and relay board, driven by a new IOP camera driver written for this project.
+
+- **Camera on the PS2:** PS3 Eye (1415:2000) support through the USB hub, with 180° rotation by default and software white balance.
+- **Live video in the browser:** a new **Camera** page streams 320×240 JPEG frames from the console. A stalled frame request is retried automatically, so the view recovers after a Wi-Fi drop without reloading.
+- **Photo capture:** take a still picture from the live view and download it to the phone or PC.
+- **Video recording to the memory card:** start, pause, resume and stop from the web panel. The PS2 writes an **AVI (MJPEG video + 8 kHz audio from the PS3 Eye microphone)** to the memory card (MC1, or MC0 when MC1 is absent) or USB storage. Free space is checked first, and a clear message appears when the card is full.
+- **One-button GIF recording:** when R1 has no relay action assigned, pressing **R1** on the gamepad starts a GIF recording and pressing it again saves it to the memory card with a date-time file name. It works while driving, without a PC.
+- **Download as AVI, MP4 or GIF:** the browser can convert a recording to MP4 (H.264 + Opus) or GIF before download. AVI is always available as a fallback.
+- **Live audio:** the camera microphone can be heard in the browser. Audio is sent without slowing down video or relay commands.
+- **HTML web control panel:** a redesigned panel with a side menu: **Robot Control**, **Camera**, **File Explorer**, **Relay Test**, **Tools** and **Settings**, in Turkish and English.
+- **File Explorer:** browse `mc0:`, `mc1:` and `mass:` with back/forward/up navigation; view, download and delete files (protected files cannot be deleted, and deletion asks for confirmation).
+- **Second relay board type:** USBRelay1/2/4/8 boards (16C0:05DF) are detected automatically next to the Seda board.
+- **Preferred network:** a known phone hotspot is chosen before other saved networks, and L2 rescans.
+- **Faster, safer driving:** quicker gamepad-to-relay response while the camera is streaming, a 50 ms dead time only when a motor reverses direction, and faster recovery of Wi-Fi, camera and relays after USB resets.
+
+Known limits: the PS3 Eye runs over the PS2's USB 1.1 bus, so live view and recordings run at about 2–4.5 frames per second. Heavy motor switching can still reset the USB hub on the physical vehicle; the software recovers, but it cannot fix the power supply. MP4/GIF conversion runs in the browser and needs internet access to load its libraries.
 
 ## Features
 
@@ -49,8 +68,9 @@ The relay is **not tied to one hub socket or USB device ID**. Tests cover eight 
 |---|---|
 | Console | PS2 Slim with homebrew ELF boot support |
 | Wi-Fi | RTL8192CU, tested **0BDA:8178** |
-| Relays | Seda Elektronik eight-channel USB HID, **178E:07D9** |
-| Hub | Four-port USB 2.0 hub, tested **0A05:7211** |
+| Camera | Sony PS3 Eye, **1415:2000** (video + microphone) |
+| Relays | Seda Elektronik eight-channel USB HID, **178E:07D9**, or USBRelay1/2/4/8, **16C0:05DF** |
+| Hub | Wazlo seven-port USB hub (internal hubs **0A05:7211**); four-port 0A05:7211 hub also tested |
 | Motors | Four RS-540 DC motors, two per side |
 | Battery | 3S 3300 mAh LiPo |
 | Regulator | **XL4016**, current PS2 supply output **8.6 V** |

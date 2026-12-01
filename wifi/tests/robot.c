@@ -28,5 +28,19 @@ int robot_test(void){RobotControl r;unsigned l,q,d,count=0;robot_init(&r);R(robo
     R(!robot_web(&r,"test64?s=305",2030));robot_tick(&r,0,1,0,2031);R(!r.test_active&&!r.desired);
     r.output_uncertain=1;R(robot_web(&r,"test64?s=306",2040)==-1);R(!robot_web(&r,"stop?s=307",2041));r.output_uncertain=0;r.usb_reset=1;R(robot_web(&r,"test64?s=308",2042)==-1);
     R(robot_web(&r,"test256?s=309",2043)==-3);R(robot_web(&r,"test1x?s=310",2044)==-3);
+    /* 0.4.81: controller ids. ChatGPT #4082 replay: forward, STOP, delayed forward -> refused */
+    {RobotControl q;robot_init(&q);q.ready=1;robot_tick(&q,0,1,1,0);
+     R(!robot_web(&q,"forward?s=10000&c=7",1));robot_tick(&q,0,1,1,2);R(!robot_web(&q,"stop?s=20000&c=7",3));robot_tick(&q,0,1,1,4);
+     R(robot_web(&q,"forward?s=10000&c=7",5)==-2);robot_tick(&q,0,1,1,6);R(!q.desired);
+     /* a newer page (counter far behind or ahead) takes over; the old id is retired, even a later sequence of it */
+     R(!robot_web(&q,"forward?s=50&c=9",7));R(robot_web(&q,"forward?s=30000&c=7",8)==-2);
+     R(!robot_web(&q,"stop?s=1&c=7",9));R(q.web_ctl==9);          /* STOP from a retired page still stops */
+     robot_tick(&q,0,1,1,10);
+     /* the refused page picks a new id and works */
+     R(!robot_web(&q,"forward?s=30001&c=8",11));robot_tick(&q,0,1,1,12);R(q.desired);
+     /* STOP from another page, then a delayed movement of the previous page: refused */
+     R(!robot_web(&q,"stop?s=5&c=11",13));R(robot_web(&q,"forward?s=30002&c=8",14)==-2);
+     /* legacy page without &c=: strict sequence */
+     robot_tick(&q,0,1,1,15);R(!robot_web(&q,"forward?s=100",15));R(robot_web(&q,"forward?s=99",16)==-2);}
     printf("ROBOT_TEST PASS checks=%u groups-pad-priority-web-stop-timeout-network-loss-stale-command-maintenance-timed\n",count);return 0;
 }

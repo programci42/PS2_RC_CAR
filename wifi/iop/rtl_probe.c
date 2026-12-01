@@ -213,6 +213,7 @@ static void *rpc(int command,void *buffer,int size) {
     if(command==RTL_RPC_DEVICE){inventory_device(buffer);((UsbInventoryDevice*)buffer)->driver_flags=((UsbInventoryDevice*)buffer)->present&&((UsbInventoryDevice*)buffer)->id==(unsigned)device;return buffer;}
     if(command==RTL_RPC_HUB_POWER){inventory_hub_power(buffer);return buffer;}
     if(command==RTL_RPC_USB_CHECK){inventory_presence(buffer,RTL_VID,RTL_PID);return buffer;}
+    if(command==RTL_RPC_USB_CACHED){inventory_cached(buffer);return buffer;}
 #endif
     if(command==RTL_RPC_RECOVER)recover_usb();
 #ifdef RTL_PHYSICAL_RADIO

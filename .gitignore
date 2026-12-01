@@ -47,3 +47,11 @@ node_modules/
 wifi/**/*.elf
 !wifi/Release/Wifi.elf
 wifi/**/*.map
+
+# Local analysis / scratch (not published)
+graphify-out/
+wifi/graphify-out/
+**/__pycache__/
+wifi/rtl-vm-data/
+docs/canli-*/
+*.yuyv

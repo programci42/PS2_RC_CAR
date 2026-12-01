@@ -27,7 +27,7 @@ int wifi_files_path(const char*encoded,char out[WF_PATH]){char raw[WF_PATH];cons
 int wifi_files_protected(const WifiFiles*f,const char*p,int deleting){const char*base=strrchr(p,'/');char first[64];unsigned n=0;const char*s=strchr(p,':');
  if(!base||!base[1]){return 1;}base++;
  if(same(base,"Wifi.seed")||same(base,"SEED.DAT")||same(base,"NET0.DAT")||same(base,"NET1.DAT")){return 1;}
- if(deleting&&same(p,f->running)){return 1;}
+ if(deleting&&(same(p,f->running)||same(base,"bilinenaglar.csv"))){return 1;}   /* ismail 21.11.2026: known-networks list is never deleted (upload/update still allowed) */
  if(strncmp(p,"mc0:",4)&&strncmp(p,"mc1:",4)){return 0;}
  s++;while(*s=='/')s++;while(*s&&*s!='/'&&n+1<sizeof(first))first[n++]=toupper((unsigned char)*s++);first[n]=0;
  if(!strcmp(first,"BOOT")||!strcmp(first,"SYS-CONF")||!strcmp(first,"FMCB")||!strcmp(first,"FREEMCB.CNF")||!strcmp(first,"OSDSYS")){return 1;}
@@ -58,6 +58,22 @@ static int memory_reply(WifiFiles*f,WfReply*r,int status,const char*type,char*da
 static int text(WifiFiles*f,WfReply*r,int status,const char*message){unsigned n=strlen(message);char*p=malloc(n+1);if(!p){return -1;}memcpy(p,message,n+1);return memory_reply(f,r,status,"text/plain; charset=utf-8",p,n);}
 static int query(const char*target,const char*key,char*out,unsigned cap){const char*p=strchr(target,'?');unsigned len=strlen(key),n;if(!p){return 0;}p++;
  while(*p){const char*end=strchr(p,'&');if(!end)end=p+strlen(p);if((unsigned)(end-p)>len&&p[len]=='='&&!memcmp(p,key,len)){n=end-p-len-1;if(n>=cap){return -1;}memcpy(out,p+len+1,n);out[n]=0;return 1;}p=*end?end+1:end;}return 0;}
+/* ismail #4292: one folder as JSON for the web file explorer (MC0/MC1/MASS tabs). */
+static void json_str(const char*s,char*out,unsigned cap){unsigned n=0;for(;*s&&n+7<cap;s++){unsigned char c=(unsigned char)*s;
+ if(c=='"'||c=='\\'){out[n++]='\\';out[n++]=c;}else if(c<32)n+=snprintf(out+n,cap-n,"\\u%04x",c);else out[n++]=c;}out[n]=0;}
+static int dir_json(WifiFiles*f,const char*path,WfReply*r){WfEntry*entries,e;unsigned capacity=64,used=0,cap=0,shown=0;int count,i;char*out=0,name[600],child[WF_PATH];
+ {int st=f->io.stat(f->io.ctx,path,&e),root=strlen(path)>=2&&!strcmp(path+strlen(path)-2,":/");
+  if(st==0&&!e.dir){return text(f,r,409,"Not a folder.");}if(st<0&&!root){return text(f,r,404,"Folder not found.");}}
+ for(;;){entries=calloc(capacity,sizeof(*entries));if(!entries){return text(f,r,507,"Out of memory.");}count=f->io.list(f->io.ctx,path,entries,capacity);if(count!=-2||capacity==WF_ENTRIES)break;free(entries);capacity*=2;}
+ if(count<0){free(entries);return text(f,r,404,"Cannot open folder (no card/device?).");}
+ json_str(path,name,sizeof(name));if(append(&out,&used,&cap,"{\"path\":\"%s\",\"entries\":[",name)){goto bad;}
+ for(i=0;i<count;i++){if(!strcmp(entries[i].name,".")||!strcmp(entries[i].name,".."))continue;
+  if(snprintf(child,sizeof(child),"%s%s%s",path,path[strlen(path)-1]=='/'?"":"/",entries[i].name)>=(int)sizeof(child))continue;
+  json_str(entries[i].name,name,sizeof(name));
+  if(append(&out,&used,&cap,"%s{\"n\":\"%s\",\"s\":%lu,\"d\":%u,\"p\":%u}",shown?",":"",name,(unsigned long)entries[i].size,entries[i].dir?1u:0u,
+     (!entries[i].dir&&wifi_files_protected(f,child,1))?1u:0u)){goto bad;}shown++;}
+ if(append(&out,&used,&cap,"]}")){goto bad;}free(entries);return memory_reply(f,r,200,"application/json; charset=utf-8",out,used);
+bad:free(entries);free(out);return text(f,r,507,"Folder listing too large.");}
 static int tree(WifiFiles*f,const char*path,unsigned depth,unsigned*total,char**out,unsigned*used,unsigned*cap){WfEntry*entries;unsigned capacity=64;int count,i;char escaped[1600],url[WF_PATH*3+1],child[WF_PATH];
  if(depth>32){return -1;}
  for(;;){entries=calloc(capacity,sizeof(*entries));if(!entries){return -1;}count=f->io.list(f->io.ctx,path,entries,capacity);if(count!=-2||capacity==WF_ENTRIES)break;free(entries);capacity*=2;}
@@ -162,9 +178,10 @@ int wifi_files_request(WifiFiles*f,const char*method,const char*target,const cha
   }return text(f,r,400,"Unknown upload command.");
  }
  if(strcmp(method,"GET")&&strcmp(method,"HEAD")){return 0;}
- {static const char*keys[]={"ls","del","download","view","raw"};unsigned k;
-  for(k=0;k<5;k++){q=query(target,keys[k],value,sizeof(value));if(!q)continue;if(q<0||wifi_files_path(value,path)){return text(f,r,400,"Invalid path. Use mc0:/ mc1:/ mass:/.");}
+ {static const char*keys[]={"ls","del","download","view","raw","dir"};unsigned k;
+  for(k=0;k<6;k++){q=query(target,keys[k],value,sizeof(value));if(!q)continue;if(q<0||wifi_files_path(value,path)){return text(f,r,400,"Invalid path. Use mc0:/ mc1:/ mass:/.");}
    if(same(path,f->running))snprintf(path,sizeof(path),"%s",f->running);
+   if(k==5){return dir_json(f,path,r);}
    if(k==0){char*out=0,escaped[1600];unsigned used=0,cap=0,total=0;escape(path,escaped,sizeof(escaped),0);
     if(append(&out,&used,&cap,"<!doctype html><meta charset=utf-8><title>PS2 file tree</title><style>body{font:14px monospace;background:#101827;color:#eef;padding:18px}a{color:#6dd}pre{white-space:pre-wrap}</style><h2>%s</h2><pre>",escaped)||tree(f,path,0,&total,&out,&used,&cap)||append(&out,&used,&cap,"</pre><p>%u entries</p>",total)){free(out);return text(f,r,507,"Cannot read tree or exceeded 4096 entries / depth 32 / 2 MiB view limit.");}return memory_reply(f,r,200,"text/html; charset=utf-8",out,used);
    }

@@ -1,7 +1,7 @@
 #include "robot_control.h"
 #include <string.h>
 #include <stdlib.h>
-void robot_init(RobotControl*r){memset(r,0,sizeof(*r));r->right=1;r->deadms=100;r->mode=9;}
+void robot_init(RobotControl*r){memset(r,0,sizeof(*r));r->right=1;r->deadms=ROBOT_REVERSE_DEAD_MS;r->mode=9;}
 unsigned robot_mask(const RobotControl*r,unsigned d){unsigned l=0,q=0;if(r->left>3||r->right>3||r->left==r->right)return 0;
     if(d==ROBOT_FORWARD)l=q=1;
     if(d==ROBOT_BACK)l=q=2;
@@ -11,8 +11,20 @@ unsigned robot_mask(const RobotControl*r,unsigned d){unsigned l=0,q=0;if(r->left
 int robot_web(void*ctx,const char*input,uint32_t now){RobotControl*r=ctx;unsigned d;char cmd[16];const char*q=strstr(input,"?s=");uint32_t seq;
     if(!q||q-input<1||q-input>15)return -3;
     memcpy(cmd,input,q-input);cmd[q-input]=0;seq=(uint32_t)strtoul(q+3,0,10);
-    if(r->seq_seen&&(int32_t)(seq-r->web_seq)<=0&&strcmp(cmd,"stop"))return -2;
-    if(!r->seq_seen||(int32_t)(seq-r->web_seq)>0){r->web_seq=seq;r->seq_seen=1;}
+    /* 0.4.81 (ismail #4076, ChatGPT #4082): each panel load sends its own controller id
+       (&c=). Within one controller the sequence is strict, so a movement delayed past a
+       STOP never comes back. Another controller (a newer tab, phone or test page) takes
+       over and the previous id is retired: its delayed packets are refused for good.
+       A refused page picks a new id (409) and works on the next press. STOP always
+       stops. Pages without &c= (cached old page) are controller 0 with the strict rule. */
+    {const char*cq=strstr(input,"&c=");uint32_t ctl=cq?(uint32_t)strtoul(cq+3,0,10):0;unsigned i,retired=0,stop=!strcmp(cmd,"stop");
+     for(i=0;i<r->retired_n&&i<8;i++)if(r->retired_ctl[i]==ctl)retired=1;
+     if(retired){if(!stop)return -2;}
+     else if(!r->seq_seen||ctl!=r->web_ctl){
+        if(r->seq_seen){r->retired_ctl[r->retired_n%8]=r->web_ctl;r->retired_n++;if(r->retired_n>=16)r->retired_n=8;}
+        r->web_ctl=ctl;r->web_seq=seq;r->seq_seen=1;}
+     else{if((int32_t)(seq-r->web_seq)<=0&&!stop)return -2;
+        if((int32_t)(seq-r->web_seq)>0)r->web_seq=seq;}}
     if(!strcmp(cmd,"stop")){r->test_active=r->test_mask=0;r->web=0;r->timed=0;r->halt=1;r->desired=0;return 0;}
     if(!strncmp(cmd,"test",4)){char*end;unsigned long mask;
         if(cmd[4]<'0'||cmd[4]>'9')return -3;
